@@ -830,10 +830,7 @@ class HostsPage(Gtk.Box):
 
         c_copy = Gio.SimpleAction.new("copy", None)
         def _on_copy(*_):
-            text = f"{conn.username}@{conn.hostname}" if conn.username else conn.hostname
-            if conn.port != 22:
-                text += f":{conn.port}"
-            self.get_clipboard().set(text)
+            self.get_clipboard().set(conn.hostname)
         c_copy.connect("activate", _on_copy)
         action_group.add_action(c_copy)
 
