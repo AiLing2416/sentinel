@@ -255,7 +255,16 @@ class TerminalTab(Gtk.Box):
         press_gesture.set_button(1)
         press_gesture.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
         press_gesture.connect("pressed", self._on_selection_press)
+        press_gesture.connect("released", lambda *_: self._end_selecting())
+        press_gesture.connect("cancel", lambda *_: self._end_selecting())
         self._terminal.add_controller(press_gesture)
+
+        # A release can be lost when focus moves between applications mid-click;
+        # never keep output held across focus changes.
+        focus_ctrl = Gtk.EventControllerFocus.new()
+        focus_ctrl.connect("enter", lambda *_: self._end_selecting())
+        focus_ctrl.connect("leave", lambda *_: self._end_selecting())
+        self._terminal.add_controller(focus_ctrl)
 
         # Button release is observed with a legacy controller so it is seen
         # even when VTE's own drag handling claims the event sequence.
@@ -955,6 +964,20 @@ class TerminalTab(Gtk.Box):
             self._flush_held_output()
         return False
 
+    def _end_selecting(self) -> None:
+        """Clear the pointer-selecting flag and release any held output."""
+        self._selecting = False
+        self._flush_held_output()
+
+    def _held_output_watchdog(self) -> bool:
+        """Release output held by a stale press state (no real selection)."""
+        self._held_watchdog_id = 0
+        if (self._held_output and self._selecting and not self._searching
+                and not self._terminal.get_has_selection()):
+            self._selecting = False
+        self._flush_held_output()
+        return False
+
     def _flush_held_output(self) -> None:
         """Feed buffered output once the user is no longer selecting."""
         if self._output_frozen() or not self._held_output:
@@ -968,6 +991,8 @@ class TerminalTab(Gtk.Box):
         # output (login banner/prompt) would look like a hung connection.
         if self._output_frozen() and self._has_output:
             self._held_output.extend(data)
+            if not getattr(self, "_held_watchdog_id", 0):
+                self._held_watchdog_id = GLib.timeout_add(500, self._held_output_watchdog)
             if len(self._held_output) <= self._MAX_HELD_OUTPUT:
                 return
             self._selecting = False
