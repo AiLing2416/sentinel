@@ -5,13 +5,15 @@
 from __future__ import annotations
 
 import gettext
+import threading
 import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 
-from gi.repository import Adw, Gtk  # noqa: E402
+from gi.repository import Adw, GLib, Gtk  # noqa: E402
 from db.database import Database
+from services.bell_service import BellService, BellSoundOption, _format_scanned_label, _get_user_sounds_dir
 
 _ = gettext.gettext
 
@@ -34,6 +36,14 @@ CURSOR_BLINKS = [
     (_("System Default"), "system"),
     (_("Always On"), "on"),
     (_("Always Off"), "off"),
+]
+
+TERMINAL_BELL_MODES = [
+    (_("System Default"), "system"),
+    (_("Off"), "off"),
+    (_("Audible"), "audible"),
+    (_("Visual"), "visual"),
+    (_("Audible & Visual"), "both"),
 ]
 
 COLOR_SCHEMES = [
@@ -61,9 +71,14 @@ class PreferencesWindow(Adw.Window):
 
         self._db = Database()
         self._db.open()
+        self._closed = False
+        self._bell_service = BellService.get_default()
+        self._bell_sound_options: list[BellSoundOption] = []
+        self._selected_bell_sound_id: str = "system"
 
         self._build_ui()
         self._load_preferences()
+        self._start_bell_sound_scan()
 
     def _build_ui(self) -> None:
         toolbar_view = Adw.ToolbarView()
@@ -145,6 +160,34 @@ class PreferencesWindow(Adw.Window):
             "notify::selected", self._on_cursor_blink_changed
         )
         term_group.add(self._cursor_blink_row)
+
+        # Terminal Bell Mode
+        self._bell_mode_row = Adw.ComboRow(
+            title=_("Terminal Bell"),
+            subtitle=_("Choose how the terminal notifies you on bell events"),
+        )
+        bell_mode_list = [item[0] for item in TERMINAL_BELL_MODES]
+        self._bell_mode_row.set_model(Gtk.StringList.new(bell_mode_list))
+        self._bell_mode_handler = self._bell_mode_row.connect(
+            "notify::selected", self._on_bell_mode_changed
+        )
+        term_group.add(self._bell_mode_row)
+
+        # Bell Sound Selection + Preview Button
+        self._bell_sound_row = Adw.ComboRow(
+            title=_("Bell Sound"),
+            subtitle=_("Built-in and system notification sounds"),
+        )
+        self._bell_sound_handler = self._bell_sound_row.connect(
+            "notify::selected", self._on_bell_sound_changed
+        )
+        self._bell_preview_btn = Gtk.Button(icon_name="media-playback-start-symbolic")
+        self._bell_preview_btn.add_css_class("flat")
+        self._bell_preview_btn.set_valign(Gtk.Align.CENTER)
+        self._bell_preview_btn.set_tooltip_text(_("Preview bell sound"))
+        self._bell_preview_btn.connect("clicked", self._on_bell_preview_clicked)
+        self._bell_sound_row.add_suffix(self._bell_preview_btn)
+        term_group.add(self._bell_sound_row)
 
         # OSC 52 Clipboard Integration
         self._osc52_row = Adw.SwitchRow(
@@ -258,6 +301,34 @@ class PreferencesWindow(Adw.Window):
                 break
         self._cursor_blink_row.set_selected(blink_idx)
 
+        # Load Terminal Bell Mode
+        saved_bell_mode = self._db.get_meta("terminal_bell_mode", "system")
+        bell_mode_idx = 0
+        for i, (_, code) in enumerate(TERMINAL_BELL_MODES):
+            if code == saved_bell_mode:
+                bell_mode_idx = i
+                break
+        self._bell_mode_row.set_selected(bell_mode_idx)
+        self._update_bell_sound_sensitivity(saved_bell_mode)
+
+        # Load Bell Sound (base list first; distro sounds are merged asynchronously)
+        saved_bell_sound = self._db.get_meta("terminal_bell_sound", "system") or "system"
+        self._selected_bell_sound_id = saved_bell_sound
+        base_options = self._bell_service.get_base_sounds()
+        if saved_bell_sound.startswith("file:") and not any(
+            opt.id == saved_bell_sound for opt in base_options
+        ):
+            raw_path = saved_bell_sound[len("file:"):]
+            base_options.append(
+                BellSoundOption(
+                    id=saved_bell_sound,
+                    label=_format_scanned_label(raw_path, _get_user_sounds_dir()),
+                    path=raw_path,
+                    source="distro",
+                )
+            )
+        self._set_bell_sound_options(base_options, saved_bell_sound)
+
         # Load OSC 52
         saved_osc52 = self._db.get_meta("terminal_enable_osc52", "true") == "true"
         self._osc52_row.set_active(saved_osc52)
@@ -285,6 +356,8 @@ class PreferencesWindow(Adw.Window):
             self._scrollback_row.handler_block(self._scrollback_handler)
             self._cursor_shape_row.handler_block(self._cursor_shape_handler)
             self._cursor_blink_row.handler_block(self._cursor_blink_handler)
+            self._bell_mode_row.handler_block(self._bell_mode_handler)
+            self._bell_sound_row.handler_block(self._bell_sound_handler)
             self._osc52_row.handler_block(self._osc52_handler)
             self._hyperlinks_row.handler_block(self._hyperlinks_handler)
             self._search_keys_row.handler_block(self._search_keys_handler)
@@ -297,10 +370,63 @@ class PreferencesWindow(Adw.Window):
             self._scrollback_row.handler_unblock(self._scrollback_handler)
             self._cursor_shape_row.handler_unblock(self._cursor_shape_handler)
             self._cursor_blink_row.handler_unblock(self._cursor_blink_handler)
+            self._bell_mode_row.handler_unblock(self._bell_mode_handler)
+            self._bell_sound_row.handler_unblock(self._bell_sound_handler)
             self._osc52_row.handler_unblock(self._osc52_handler)
             self._hyperlinks_row.handler_unblock(self._hyperlinks_handler)
             self._search_keys_row.handler_unblock(self._search_keys_handler)
             self._fast_timeout_row.handler_unblock(self._fast_timeout_handler)
+
+    def _set_bell_sound_options(
+        self, options: list[BellSoundOption], selected_id: str
+    ) -> None:
+        self._bell_sound_options = options
+        labels = [opt.label for opt in options]
+        self._bell_sound_row.set_model(Gtk.StringList.new(labels))
+
+        selected_idx = 0
+        for i, opt in enumerate(options):
+            if opt.id == selected_id:
+                selected_idx = i
+                break
+        self._bell_sound_row.set_selected(selected_idx)
+
+    def _update_bell_sound_sensitivity(self, bell_mode: str) -> None:
+        sound_relevant = bell_mode not in ("off", "visual")
+        self._bell_sound_row.set_sensitive(sound_relevant)
+
+    def _start_bell_sound_scan(self) -> None:
+        def _worker() -> None:
+            scanned = self._bell_service.scan_all_sounds()
+            GLib.idle_add(self._apply_scanned_bell_sounds, scanned)
+
+        threading.Thread(target=_worker, daemon=True, name="bell-sound-scan").start()
+
+    def _apply_scanned_bell_sounds(self, options: list[BellSoundOption]) -> bool:
+        if self._closed:
+            return False
+
+        current_id = self._selected_bell_sound_id
+        merged = list(options)
+        if current_id.startswith("file:") and not any(
+            opt.id == current_id for opt in merged
+        ):
+            raw_path = current_id[len("file:"):]
+            merged.append(
+                BellSoundOption(
+                    id=current_id,
+                    label=_format_scanned_label(raw_path, _get_user_sounds_dir()),
+                    path=raw_path,
+                    source="distro",
+                )
+            )
+
+        self._bell_sound_row.handler_block(self._bell_sound_handler)
+        try:
+            self._set_bell_sound_options(merged, current_id)
+        finally:
+            self._bell_sound_row.handler_unblock(self._bell_sound_handler)
+        return False
 
     def _on_scheme_changed(self, *args) -> None:
         idx = self._scheme_row.get_selected()
@@ -355,6 +481,28 @@ class PreferencesWindow(Adw.Window):
             self._db.set_meta("terminal_cursor_blink", blink_code)
             self._notify_terminal_config_changed()
 
+    def _on_bell_mode_changed(self, *args) -> None:
+        idx = self._bell_mode_row.get_selected()
+        if 0 <= idx < len(TERMINAL_BELL_MODES):
+            bell_mode = TERMINAL_BELL_MODES[idx][1]
+            self._db.set_meta("terminal_bell_mode", bell_mode)
+            self._update_bell_sound_sensitivity(bell_mode)
+            self._notify_terminal_config_changed()
+
+    def _on_bell_sound_changed(self, *args) -> None:
+        idx = self._bell_sound_row.get_selected()
+        if 0 <= idx < len(self._bell_sound_options):
+            sound_id = self._bell_sound_options[idx].id
+            self._selected_bell_sound_id = sound_id
+            self._db.set_meta("terminal_bell_sound", sound_id)
+            self._notify_terminal_config_changed()
+
+    def _on_bell_preview_clicked(self, *args) -> None:
+        idx = self._bell_sound_row.get_selected()
+        if 0 <= idx < len(self._bell_sound_options):
+            sound_id = self._bell_sound_options[idx].id
+            self._bell_service.play_preview(sound_id)
+
     def _on_osc52_changed(self, *args) -> None:
         val = "true" if self._osc52_row.get_active() else "false"
         self._db.set_meta("terminal_enable_osc52", val)
@@ -382,5 +530,6 @@ class PreferencesWindow(Adw.Window):
                     win.refresh_terminal_config()
 
     def do_close_request(self) -> bool:
+        self._closed = True
         self._db.close()
         return False

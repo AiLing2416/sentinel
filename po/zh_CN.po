@@ -2675,4 +2675,46 @@ msgstr "快速超时干预"
 msgid "Detect unreachable hosts in background and abort early (0 to disable, default 5s)"
 msgstr "后台检测不可达主机并提前终止（设为 0 禁用，默认 5 秒）"
 
+msgid "Off"
+msgstr "关闭"
+
+msgid "Audible"
+msgstr "声音提示"
+
+msgid "Visual"
+msgstr "视觉提示"
+
+msgid "Audible & Visual"
+msgstr "声音与视觉"
+
+msgid "Terminal Bell"
+msgstr "终端响铃"
+
+msgid "Choose how the terminal notifies you on bell events"
+msgstr "选择终端触发响铃事件时的提醒方式"
+
+msgid "Bell Sound"
+msgstr "响铃音效"
+
+msgid "Built-in and system notification sounds"
+msgstr "内置与系统提示音效"
+
+msgid "Preview bell sound"
+msgstr "试听响铃音效"
+
+msgid "Built-in: Soft Ping"
+msgstr "内置：柔和清脆"
+
+msgid "Built-in: Glass Chime"
+msgstr "内置：轻柔风铃"
+
+msgid "Built-in: Classic Beep"
+msgstr "内置：经典蜂鸣"
+
+msgid "User"
+msgstr "用户"
+
+msgid "System"
+msgstr "系统"
+
 

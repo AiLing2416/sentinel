@@ -2629,3 +2629,45 @@ msgstr "Synchronisation fehlgeschlagen: {e}"
 msgid "Could not resolve hostname"
 msgstr "Hostname konnte nicht aufgelöst werden"
 
+msgid "Off"
+msgstr "Aus"
+
+msgid "Audible"
+msgstr "Akustisch"
+
+msgid "Visual"
+msgstr "Visuell"
+
+msgid "Audible & Visual"
+msgstr "Akustisch & Visuell"
+
+msgid "Terminal Bell"
+msgstr "Terminal-Signalton"
+
+msgid "Choose how the terminal notifies you on bell events"
+msgstr "Auswählen, wie das Terminal bei Signalton-Ereignissen benachrichtigt"
+
+msgid "Bell Sound"
+msgstr "Signalton-Klang"
+
+msgid "Built-in and system notification sounds"
+msgstr "Integrierte und System-Benachrichtigungstöne"
+
+msgid "Preview bell sound"
+msgstr "Signalton anhören"
+
+msgid "Built-in: Soft Ping"
+msgstr "Integriert: Sanftes Ping"
+
+msgid "Built-in: Glass Chime"
+msgstr "Integriert: Glasklang"
+
+msgid "Built-in: Classic Beep"
+msgstr "Integriert: Klassischer Piepton"
+
+msgid "User"
+msgstr "Benutzer"
+
+msgid "System"
+msgstr "System"
+

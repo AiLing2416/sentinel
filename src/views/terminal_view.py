@@ -22,6 +22,7 @@ gi.require_version("Vte", "3.91")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango, Vte  # noqa: E402
 
 from models.connection import Connection
+from services.bell_service import BellService, VALID_BELL_MODES, resolve_bell_behavior
 from services.ssh_service import SSHService
 
 import json
@@ -75,6 +76,8 @@ def get_terminal_config(force_refresh: bool = False) -> dict[str, Any]:
             scrollback = db.get_meta("terminal_scrollback_lines", "10000")
             cursor_shape = db.get_meta("terminal_cursor_shape", "block")
             cursor_blink = db.get_meta("terminal_cursor_blink", "system")
+            bell_mode = db.get_meta("terminal_bell_mode", "system")
+            bell_sound = db.get_meta("terminal_bell_sound", "system")
             enable_osc52 = db.get_meta("terminal_enable_osc52", "true") == "true"
             enable_hyperlinks = db.get_meta("terminal_enable_hyperlinks", "true") == "true"
             search_forward_keys = db.get_meta("terminal_search_forward_keys", "true") == "true"
@@ -85,6 +88,8 @@ def get_terminal_config(force_refresh: bool = False) -> dict[str, Any]:
                 "scrollback_lines": int(scrollback) if scrollback and scrollback.isdigit() else 10000,
                 "cursor_shape": cursor_shape if cursor_shape else "block",
                 "cursor_blink": cursor_blink if cursor_blink else "system",
+                "bell_mode": bell_mode if bell_mode in VALID_BELL_MODES else "system",
+                "bell_sound": bell_sound if bell_sound else "system",
                 "enable_osc52": enable_osc52,
                 "enable_hyperlinks": enable_hyperlinks,
                 "search_forward_keys": search_forward_keys,
@@ -98,6 +103,8 @@ def get_terminal_config(force_refresh: bool = False) -> dict[str, Any]:
                 "scrollback_lines": 10000,
                 "cursor_shape": "block",
                 "cursor_blink": "system",
+                "bell_mode": "system",
+                "bell_sound": "system",
                 "enable_osc52": True,
                 "enable_hyperlinks": True,
                 "search_forward_keys": True,
@@ -163,6 +170,16 @@ class TerminalTab(Gtk.Box):
         self._last_mouse_x: float = -1.0
         self._last_mouse_y: float = -1.0
 
+        # Bell state
+        self._bell_mode: str = "system"
+        self._bell_sound: str = "system"
+        self._bell_audible: bool = False
+        self._bell_visual: bool = False
+        self._bell_flash_timer_id: int = 0
+        self._bell_flash_overlay: Gtk.Box | None = None
+        self._on_bell: Callable[[], None] | None = None
+        self._on_clear_bell_attention: Callable[[], None] | None = None
+
         self._build_ui()
         
         if self.is_remote:
@@ -227,8 +244,9 @@ class TerminalTab(Gtk.Box):
         except Exception as e:
             logger.warning(f"TerminalTab: Failed to register URL regex in VTE: {e}")
 
-        # Signal connections for hyperlinks
+        # Signal connections for hyperlinks & bell
         self._terminal.connect("hyperlink-hover-uri-changed", self._on_hyperlink_hover_uri_changed)
+        self._terminal.connect("bell", self._on_terminal_bell)
 
         # Mouse motion controller to detect hover over links / regex matches and pointer avoidance
         motion_ctrl = Gtk.EventControllerMotion.new()
@@ -392,6 +410,13 @@ class TerminalTab(Gtk.Box):
         overlay = Gtk.Overlay(hexpand=True, vexpand=True)
         overlay.set_child(self._terminal)
         overlay.add_overlay(self._resize_sensor)
+
+        self._bell_flash_overlay = Gtk.Box(hexpand=True, vexpand=True)
+        self._bell_flash_overlay.add_css_class("terminal-bell-flash")
+        self._bell_flash_overlay.set_can_target(False)
+        self._bell_flash_overlay.set_visible(False)
+        overlay.add_overlay(self._bell_flash_overlay)
+
         overlay.add_overlay(self._search_box)
         self._search_overlay = overlay
 
@@ -546,6 +571,65 @@ class TerminalTab(Gtk.Box):
         self._enable_hyperlinks = cfg.get("enable_hyperlinks", True)
         self._search_forward_keys = cfg.get("search_forward_keys", True)
         self._terminal.set_allow_hyperlink(self._enable_hyperlinks)
+
+        self._bell_mode = cfg.get("bell_mode", "system")
+        self._bell_sound = cfg.get("bell_sound", "system")
+        audible, visual = resolve_bell_behavior(self._bell_mode)
+        self._bell_audible = audible
+        self._bell_visual = visual
+
+        # Use VTE native system bell only when audible is enabled with "system" sound
+        use_native_bell = audible and self._bell_sound == "system"
+        self._terminal.set_audible_bell(use_native_bell)
+
+        if not visual:
+            self._clear_bell_flash()
+            if getattr(self, "_on_clear_bell_attention", None):
+                self._on_clear_bell_attention()
+
+    def _on_terminal_bell(self, _terminal: Vte.Terminal) -> None:
+        """Handle VTE bell events for custom sounds and visual notifications."""
+        if self._bell_audible and self._bell_sound != "system":
+            BellService.get_default().play_sound(self._bell_sound)
+
+        if self._bell_visual:
+            if getattr(self, "_on_bell", None):
+                self._on_bell()
+            else:
+                self.trigger_visual_bell_flash()
+
+    def trigger_visual_bell_flash(self) -> None:
+        """Briefly flash the terminal border/overlay to indicate a visual bell."""
+        overlay = getattr(self, "_bell_flash_overlay", None)
+        if overlay is None:
+            return
+
+        if getattr(self, "_bell_flash_timer_id", 0):
+            GLib.source_remove(self._bell_flash_timer_id)
+            self._bell_flash_timer_id = 0
+
+        overlay.set_visible(True)
+        self._bell_flash_timer_id = GLib.timeout_add(180, self._on_bell_flash_timeout)
+
+    def _on_bell_flash_timeout(self) -> bool:
+        """Timeout callback to hide the visual bell overlay."""
+        self._bell_flash_timer_id = 0
+        overlay = getattr(self, "_bell_flash_overlay", None)
+        if overlay is not None:
+            overlay.set_visible(False)
+        return False
+
+    def _clear_bell_flash(self) -> None:
+        """Hide the visual bell overlay and cancel any pending timer."""
+        if getattr(self, "_bell_flash_timer_id", 0):
+            try:
+                GLib.source_remove(self._bell_flash_timer_id)
+            except Exception:
+                pass
+            self._bell_flash_timer_id = 0
+        overlay = getattr(self, "_bell_flash_overlay", None)
+        if overlay is not None:
+            overlay.set_visible(False)
 
     def _apply_theme(self) -> None:
         theme = get_terminal_theme()
@@ -1316,6 +1400,8 @@ class TerminalTab(Gtk.Box):
         if self._vte_resize_timer_id:
             GLib.source_remove(self._vte_resize_timer_id)
             self._vte_resize_timer_id = 0
+
+        self._clear_bell_flash()
             
         if hasattr(self, "_slave_fd") and self._slave_fd:
             try:
@@ -1380,6 +1466,21 @@ class TerminalTabView:
     @property
     def has_tabs(self) -> bool:
         return self._tab_view.get_n_pages() > 0
+    def _bind_tab_bell_handlers(self, terminal_tab: TerminalTab, page: Adw.TabPage) -> None:
+        """Bind foreground flash and background tab attention handlers for a terminal tab."""
+        def _handle_bell(t: TerminalTab = terminal_tab, p: Adw.TabPage = page) -> None:
+            if self._tab_view.get_selected_page() == p:
+                t.trigger_visual_bell_flash()
+            else:
+                p.set_needs_attention(True)
+
+        def _clear_attention(p: Adw.TabPage = page) -> None:
+            if p.get_needs_attention():
+                p.set_needs_attention(False)
+
+        terminal_tab._on_bell = _handle_bell
+        terminal_tab._on_clear_bell_attention = _clear_attention
+
     def open_ssh_tab(self, connection: Connection, on_os_detected: Callable | None = None) -> Any:
         """Open an SSH terminal tab for a connection."""
         terminal_tab = TerminalTab(
@@ -1391,6 +1492,7 @@ class TerminalTabView:
 
         page = self._tab_view.append(terminal_tab)
         terminal_tab._on_close = lambda t=terminal_tab: self._close_specific_tab_by_widget(t)
+        self._bind_tab_bell_handlers(terminal_tab, page)
         
         page.set_title(terminal_tab.title)
         page.set_icon(Gio.ThemedIcon.new("utilities-terminal-symbolic"))
@@ -1411,6 +1513,7 @@ class TerminalTabView:
 
         page = self._tab_view.append(terminal_tab)
         terminal_tab._on_close = lambda t=terminal_tab: self._close_specific_tab_by_widget(t)
+        self._bind_tab_bell_handlers(terminal_tab, page)
         
         page.set_title(_("Local Shell"))
         page.set_icon(Gio.ThemedIcon.new("computer-symbolic"))
@@ -1494,6 +1597,8 @@ class TerminalTabView:
         """Focus the terminal when a tab is selected."""
         page = tab_view.get_selected_page()
         if page:
+            if page.get_needs_attention():
+                page.set_needs_attention(False)
             terminal_tab: TerminalTab = page.get_child()
             GLib.idle_add(lambda: terminal_tab.grab_focus() and False)
 
@@ -1509,6 +1614,8 @@ class TerminalTabView:
         # Rewire close handler to point to this new view
         if hasattr(child, "_on_close"):
             child._on_close = lambda t=child: self._close_specific_tab_by_widget(t)
+        if isinstance(child, TerminalTab):
+            self._bind_tab_bell_handlers(child, page)
 
     def _on_page_detached(self, tab_view: Adw.TabView, page: Adw.TabPage, position: int) -> None:
         """When a page is transferred out of this view."""

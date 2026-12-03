@@ -2269,3 +2269,59 @@ msgstr ""
 #: src/services/ssh_service.py:506
 msgid "Could not resolve hostname"
 msgstr ""
+
+#: src/views/preferences_dialog.py:42
+msgid "Off"
+msgstr ""
+
+#: src/views/preferences_dialog.py:43
+msgid "Audible"
+msgstr ""
+
+#: src/views/preferences_dialog.py:44
+msgid "Visual"
+msgstr ""
+
+#: src/views/preferences_dialog.py:45
+msgid "Audible & Visual"
+msgstr ""
+
+#: src/views/preferences_dialog.py:166
+msgid "Terminal Bell"
+msgstr ""
+
+#: src/views/preferences_dialog.py:167
+msgid "Choose how the terminal notifies you on bell events"
+msgstr ""
+
+#: src/views/preferences_dialog.py:178
+msgid "Bell Sound"
+msgstr ""
+
+#: src/views/preferences_dialog.py:179
+msgid "Built-in and system notification sounds"
+msgstr ""
+
+#: src/views/preferences_dialog.py:187
+msgid "Preview bell sound"
+msgstr ""
+
+#: src/services/bell_service.py:181
+msgid "Built-in: Soft Ping"
+msgstr ""
+
+#: src/services/bell_service.py:182
+msgid "Built-in: Glass Chime"
+msgstr ""
+
+#: src/services/bell_service.py:183
+msgid "Built-in: Classic Beep"
+msgstr ""
+
+#: src/services/bell_service.py:197
+msgid "User"
+msgstr ""
+
+#: src/services/bell_service.py:203
+msgid "System"
+msgstr ""

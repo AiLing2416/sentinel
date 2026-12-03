@@ -451,6 +451,27 @@ class SentinelApplication(Adw.Application):
             box-shadow: 0 -1px 3px alpha(black, 0.08);
         }
 
+        /* Background tab requesting attention (visual bell) */
+        .chrome-tab.needs-attention {
+            background: alpha(@accent_bg_color, 0.16);
+            border-color: alpha(@accent_color, 0.45);
+            box-shadow: inset 0 2px 0 @accent_color;
+        }
+        .chrome-tab.needs-attention .chrome-tab-icon {
+            color: @accent_color;
+            opacity: 1.0;
+        }
+        .chrome-tab.needs-attention .chrome-tab-label {
+            opacity: 0.95;
+            font-weight: 600;
+        }
+
+        /* Foreground visual bell overlay on terminal */
+        .terminal-bell-flash {
+            background: alpha(@accent_color, 0.12);
+            box-shadow: inset 0 0 0 2px alpha(@accent_color, 0.85);
+        }
+
         /* Tab icon */
         .chrome-tab-icon {
             opacity: 0.7;

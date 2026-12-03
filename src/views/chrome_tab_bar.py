@@ -70,6 +70,7 @@ class ChromeTab(Gtk.Box):
 
         self._build_content()
         self._connect_signals()
+        self._sync_needs_attention()
 
     @property
     def page(self) -> Adw.TabPage:
@@ -86,6 +87,7 @@ class ChromeTab(Gtk.Box):
             self.add_css_class("active")
         else:
             self.remove_css_class("active")
+        self._sync_needs_attention()
 
     # ── Build ──────────────────────────────────────────────
 
@@ -142,6 +144,7 @@ class ChromeTab(Gtk.Box):
         self._page.connect("notify::title", self._on_page_title_changed)
         self._page.connect("notify::icon", self._on_page_icon_changed)
         self._page.connect("notify::loading", self._on_page_loading_changed)
+        self._page.connect("notify::needs-attention", self._on_page_needs_attention_changed)
 
         # Drag Source (Initiate drag)
         self._drag_source = Gtk.DragSource()
@@ -187,6 +190,15 @@ class ChromeTab(Gtk.Box):
         self._spinner.set_visible(loading)
         self._spinner.set_spinning(loading)
         self._icon.set_visible(not loading)
+
+    def _on_page_needs_attention_changed(self, _page: Adw.TabPage, _pspec) -> None:  # noqa: ANN001
+        self._sync_needs_attention()
+
+    def _sync_needs_attention(self) -> None:
+        if self._page.get_needs_attention() and not self._selected:
+            self.add_css_class("needs-attention")
+        else:
+            self.remove_css_class("needs-attention")
 
     def _on_drag_prepare(self, source: Gtk.DragSource, x: float, y: float) -> Gdk.ContentProvider | None:
         _drag_state.page = self._page
@@ -235,6 +247,7 @@ class ChromeTab(Gtk.Box):
         icon = self._page.get_icon()
         if icon:
             self._icon.set_from_gicon(icon)
+        self._sync_needs_attention()
 
 
 # ── Chrome Tab Bar ───────────────────────────────────────────────────────────

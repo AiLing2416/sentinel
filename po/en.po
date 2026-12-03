@@ -2532,3 +2532,45 @@ msgstr "Sync failed: {e}"
 msgid "Could not resolve hostname"
 msgstr "Could not resolve hostname"
 
+msgid "Off"
+msgstr "Off"
+
+msgid "Audible"
+msgstr "Audible"
+
+msgid "Visual"
+msgstr "Visual"
+
+msgid "Audible & Visual"
+msgstr "Audible & Visual"
+
+msgid "Terminal Bell"
+msgstr "Terminal Bell"
+
+msgid "Choose how the terminal notifies you on bell events"
+msgstr "Choose how the terminal notifies you on bell events"
+
+msgid "Bell Sound"
+msgstr "Bell Sound"
+
+msgid "Built-in and system notification sounds"
+msgstr "Built-in and system notification sounds"
+
+msgid "Preview bell sound"
+msgstr "Preview bell sound"
+
+msgid "Built-in: Soft Ping"
+msgstr "Built-in: Soft Ping"
+
+msgid "Built-in: Glass Chime"
+msgstr "Built-in: Glass Chime"
+
+msgid "Built-in: Classic Beep"
+msgstr "Built-in: Classic Beep"
+
+msgid "User"
+msgstr "User"
+
+msgid "System"
+msgstr "System"
+
