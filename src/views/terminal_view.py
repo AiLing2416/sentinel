@@ -152,6 +152,9 @@ class TerminalTab(Gtk.Box):
         # Output held back while the user is selecting text (VTE clears the
         # selection whenever the underlying content is rewritten)
         self._selecting: bool = False
+        # Set when real PTY input (e.g. paste) resumes live output while keeping
+        # the current selection intact
+        self._selection_unfrozen: bool = False
         # Output is also held back while the search bar is open
         self._searching: bool = False
         self._has_output: bool = False
@@ -296,7 +299,7 @@ class TerminalTab(Gtk.Box):
         key_ctrl.connect("key-pressed", self._on_key_unfreeze)
         self._terminal.add_controller(key_ctrl)
 
-        self._terminal.connect("selection-changed", lambda *_: self._flush_held_output())
+        self._terminal.connect("selection-changed", self._on_selection_changed)
 
         # Signals & Event Handling
         # Use a PTY bridge to capture ALL keyboard input (Control keys, Esc, Arrows, Fn keys, etc.)
@@ -932,7 +935,7 @@ class TerminalTab(Gtk.Box):
             # (auto-scroll is already suspended). The current search match is
             # itself a selection, so it must not freeze output either.
             return not self._search_forward_keys
-        return self._terminal.get_has_selection()
+        return self._terminal.get_has_selection() and not self._selection_unfrozen
 
     _SEARCH_MARGIN = 12
 
@@ -1018,7 +1021,12 @@ class TerminalTab(Gtk.Box):
 
     def _on_selection_press(self, gesture: Gtk.GestureClick, n_press: int, x: float, y: float) -> None:
         self._selecting = True
+        self._selection_unfrozen = False
         self._suspend_follow()
+
+    def _on_selection_changed(self, *_args: Any) -> None:
+        self._selection_unfrozen = False
+        self._flush_held_output()
 
     def _on_terminal_event(self, controller: Gtk.EventControllerLegacy, event: Gdk.Event | None) -> bool:
         if not event:
@@ -1034,19 +1042,34 @@ class TerminalTab(Gtk.Box):
 
     def _on_key_unfreeze(self, controller: Gtk.EventControllerKey, keyval: int,
                          keycode: int, state: Gdk.ModifierType) -> bool:
-        """Typing resumes live output; copy shortcuts and bare modifiers do not."""
+        """Typing resumes live output; copy/paste shortcuts and bare modifiers keep selection."""
         modifier_keys = {
             Gdk.KEY_Shift_L, Gdk.KEY_Shift_R, Gdk.KEY_Control_L, Gdk.KEY_Control_R,
             Gdk.KEY_Alt_L, Gdk.KEY_Alt_R, Gdk.KEY_Super_L, Gdk.KEY_Super_R,
         }
-        if keyval in modifier_keys or (state & Gdk.ModifierType.CONTROL_MASK
-                                       and state & Gdk.ModifierType.SHIFT_MASK):
+        is_shift_insert = (
+            keyval in (Gdk.KEY_Insert, Gdk.KEY_KP_Insert)
+            and bool(state & Gdk.ModifierType.SHIFT_MASK)
+        )
+        if keyval in modifier_keys or is_shift_insert or (
+            state & Gdk.ModifierType.CONTROL_MASK
+            and state & Gdk.ModifierType.SHIFT_MASK
+        ):
             return False
         if self._held_output or self._terminal.get_has_selection():
             self._terminal.unselect_all()
             self._selecting = False
+            self._selection_unfrozen = False
             self._flush_held_output()
         return False
+
+    def _unfreeze_for_input(self) -> None:
+        """Resume live output on real PTY input while preserving any selection."""
+        if self._selecting or self._terminal.get_has_selection() or self._held_output:
+            self._selecting = False
+            if self._terminal.get_has_selection():
+                self._selection_unfrozen = True
+            self._flush_held_output()
 
     def _end_selecting(self) -> None:
         """Clear the pointer-selecting flag and release any held output."""
@@ -1111,6 +1134,7 @@ class TerminalTab(Gtk.Box):
                         
                     # logger.info(f"TerminalTab: Captured User Input: {data!r}")
                     if self._session_bridge and not self._read_only:
+                        self._unfreeze_for_input()
                         self._session_bridge.write(data)
             except (OSError, Exception) as e:
                 logger.error(f"TerminalTab: PTY read error: {e}")
@@ -1384,6 +1408,7 @@ class TerminalTab(Gtk.Box):
         self._osc52_parser.reset()
         self._held_output.clear()
         self._selecting = False
+        self._selection_unfrozen = False
         if hasattr(self, "_scroll_handler_id") and self._scroll_handler_id:
             try:
                 vadjust = self._terminal.get_vadjustment()
