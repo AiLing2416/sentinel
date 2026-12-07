@@ -152,6 +152,8 @@ class TerminalTab(Gtk.Box):
         # Output held back while the user is selecting text (VTE clears the
         # selection whenever the underlying content is rewritten)
         self._selecting: bool = False
+        # True while the user is pressing/dragging the vertical scrollbar
+        self._scrollbar_dragging: bool = False
         # Set when real PTY input (e.g. paste) resumes live output while keeping
         # the current selection intact
         self._selection_unfrozen: bool = False
@@ -284,7 +286,7 @@ class TerminalTab(Gtk.Box):
         # never keep output held across focus changes.
         focus_ctrl = Gtk.EventControllerFocus.new()
         focus_ctrl.connect("enter", lambda *_: self._end_selecting())
-        focus_ctrl.connect("leave", lambda *_: self._end_selecting())
+        focus_ctrl.connect("leave", lambda *_: (self._end_selecting(), self._end_scrollbar_drag()))
         self._terminal.add_controller(focus_ctrl)
 
         # Button release is observed with a legacy controller so it is seen
@@ -438,6 +440,26 @@ class TerminalTab(Gtk.Box):
         vadjust = self._terminal.get_vadjustment()
         scrollbar.set_adjustment(vadjust)
         self._scroll_handler_id = vadjust.connect("value-changed", self._on_scroll_value_changed)
+
+        # Observe scrollbar presses/drags and wheel events in capture phase so
+        # dragging the thumb or clicking the trough suspends follow-output.
+        scrollbar_event_ctrl = Gtk.EventControllerLegacy.new()
+        scrollbar_event_ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        scrollbar_event_ctrl.connect("event", self._on_scrollbar_event)
+        scrollbar.add_controller(scrollbar_event_ctrl)
+
+        scrollbar_scroll_ctrl = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.VERTICAL)
+        scrollbar_scroll_ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        scrollbar_scroll_ctrl.connect("scroll", self._on_user_scroll)
+        scrollbar.add_controller(scrollbar_scroll_ctrl)
+
+        # GtkRange::change-value fires exclusively on user-initiated scrollbar
+        # changes (thumb drag, trough click, wheel/key on scrollbar) right
+        # before the adjustment value is updated.
+        range_widget = scrollbar.get_first_child()
+        if isinstance(range_widget, Gtk.Range):
+            range_widget.connect("change-value", self._on_scrollbar_change_value)
+
         terminal_container.append(scrollbar)
         
         self.append(terminal_container)
@@ -1251,11 +1273,51 @@ class TerminalTab(Gtk.Box):
             self._suspend_follow()
         return False
 
+    def _on_scrollbar_change_value(
+        self, range_widget: Gtk.Range, _scroll: Gtk.ScrollType, value: float
+    ) -> bool:
+        """Suspend follow-output whenever the user moves the scrollbar away from the bottom."""
+        vadjust = range_widget.get_adjustment()
+        if vadjust:
+            bottom = vadjust.get_upper() - vadjust.get_page_size()
+            if value < bottom - 1.0:
+                self._suspend_follow()
+        return False
+
+    def _on_scrollbar_event(self, controller: Gtk.EventControllerLegacy, event: Gdk.Event | None) -> bool:
+        """Suspend follow-output while the user presses or drags the scrollbar."""
+        if not event:
+            return False
+        try:
+            etype = event.get_event_type()
+            if etype in (Gdk.EventType.BUTTON_PRESS, Gdk.EventType.TOUCH_BEGIN):
+                self._scrollbar_dragging = True
+                self._suspend_follow()
+            elif etype in (
+                Gdk.EventType.BUTTON_RELEASE,
+                Gdk.EventType.TOUCH_END,
+                Gdk.EventType.TOUCH_CANCEL,
+            ):
+                self._end_scrollbar_drag()
+        except Exception:
+            pass
+        return False
+
+    def _end_scrollbar_drag(self) -> None:
+        """Clear scrollbar drag state and resume following if back at the bottom."""
+        if not self._scrollbar_dragging:
+            return
+        self._scrollbar_dragging = False
+        vadjust = self._terminal.get_vadjustment()
+        if vadjust:
+            self._on_scroll_value_changed(vadjust)
+
     def _on_scroll_value_changed(self, adjustment: Gtk.Adjustment) -> None:
         # Only re-enable following once the view is back at the bottom and no
-        # selection is active. Never disable here: programmatic scrolling
-        # (e.g. TUIs redrawing many lines) also triggers this signal.
-        if self._terminal.get_has_selection():
+        # selection or scrollbar drag is active. Never disable here:
+        # programmatic scrolling (e.g. TUIs redrawing many lines) also triggers
+        # this signal.
+        if self._scrollbar_dragging or self._selecting or self._terminal.get_has_selection():
             return
         distance_to_bottom = (
             adjustment.get_upper() - adjustment.get_page_size() - adjustment.get_value()
@@ -1408,6 +1470,7 @@ class TerminalTab(Gtk.Box):
         self._osc52_parser.reset()
         self._held_output.clear()
         self._selecting = False
+        self._scrollbar_dragging = False
         self._selection_unfrozen = False
         if hasattr(self, "_scroll_handler_id") and self._scroll_handler_id:
             try:
