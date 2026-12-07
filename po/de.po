@@ -2607,9 +2607,6 @@ msgstr "Synchronisation fehlgeschlagen: {e}"
 #~ "Bitte starten Sie die Anwendung neu, damit die Sprachänderungen wirksam "
 #~ "werden."
 
-#~ msgid "Custom"
-#~ msgstr "Benutzerdefiniert"
-
 #~ msgid "Presets"
 #~ msgstr "Presets"
 
@@ -2670,4 +2667,43 @@ msgstr "Benutzer"
 
 msgid "System"
 msgstr "System"
+
+msgid "Card Color"
+msgstr "Kartenfarbe"
+
+msgid "Hex Color (#RRGGBB)"
+msgstr "Hex-Farbe (#RRGGBB)"
+
+msgid "Auto (Auth Type)"
+msgstr "Automatisch (Auth-Typ)"
+
+msgid "Blue"
+msgstr "Blau"
+
+msgid "Teal"
+msgstr "Blaugrün"
+
+msgid "Green"
+msgstr "Grün"
+
+msgid "Yellow"
+msgstr "Gelb"
+
+msgid "Orange"
+msgstr "Orange"
+
+msgid "Red"
+msgstr "Rot"
+
+msgid "Pink"
+msgstr "Rosa"
+
+msgid "Purple"
+msgstr "Lila"
+
+msgid "Slate"
+msgstr "Schiefergrau"
+
+msgid "Custom"
+msgstr "Benutzerdefiniert"
 

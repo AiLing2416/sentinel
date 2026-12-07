@@ -643,6 +643,7 @@ class SecureVault:
             "created_at": conn.created_at.isoformat(),
             "agent_forwarding": "1" if conn.agent_forwarding else "0",
             "sort_order": str(conn.sort_order),
+            "color": conn.color or "",
         }
         
         nonce, ct = self._encrypt(payload)
@@ -684,7 +685,8 @@ class SecureVault:
                 last_connected=last_conn,
                 created_at=datetime.datetime.fromisoformat(val("created_at")),
                 agent_forwarding=val("agent_forwarding") == "1",
-                sort_order=int(val("sort_order") or 0)
+                sort_order=int(val("sort_order") or 0),
+                color=val("color") or None,
             )
         except Exception as e:
             logger.error("SecureVault: Failed to decrypt connection '%s': %s", conn_id, e)

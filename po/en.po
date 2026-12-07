@@ -2511,9 +2511,6 @@ msgstr "Sync failed: {e}"
 #~ msgid "Please restart the application for language changes to take effect."
 #~ msgstr "Please restart the application for language changes to take effect."
 
-#~ msgid "Custom"
-#~ msgstr "Custom"
-
 #~ msgid "Presets"
 #~ msgstr "Presets"
 
@@ -2573,4 +2570,43 @@ msgstr "User"
 
 msgid "System"
 msgstr "System"
+
+msgid "Card Color"
+msgstr "Card Color"
+
+msgid "Hex Color (#RRGGBB)"
+msgstr "Hex Color (#RRGGBB)"
+
+msgid "Auto (Auth Type)"
+msgstr "Auto (Auth Type)"
+
+msgid "Blue"
+msgstr "Blue"
+
+msgid "Teal"
+msgstr "Teal"
+
+msgid "Green"
+msgstr "Green"
+
+msgid "Yellow"
+msgstr "Yellow"
+
+msgid "Orange"
+msgstr "Orange"
+
+msgid "Red"
+msgstr "Red"
+
+msgid "Pink"
+msgstr "Pink"
+
+msgid "Purple"
+msgstr "Purple"
+
+msgid "Slate"
+msgstr "Slate"
+
+msgid "Custom"
+msgstr "Custom"
 

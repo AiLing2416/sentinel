@@ -744,11 +744,18 @@ class SentinelApplication(Adw.Application):
         .host-card-v2.auth-stripe-password,
         .host-card-v2.auth-stripe-agent,
         .host-card-v2.auth-stripe-vault,
-        .host-card-v2.auth-stripe-key_passphrase {
+        .host-card-v2.auth-stripe-key_passphrase,
+        .host-card-v2.custom-stripe {
             border-top-color: transparent;
             background-size: 100% 4px;
             background-repeat: no-repeat;
             background-position: top left;
+        }
+        .color-swatch-preview {
+            border-radius: 5px;
+            border: 1px solid alpha(currentColor, 0.22);
+            min-width: 18px;
+            min-height: 18px;
         }
         .host-card-v2.auth-stripe-key {
             background-image: linear-gradient(90deg, @blue_3, @blue_4);

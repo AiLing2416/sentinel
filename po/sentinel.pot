@@ -2325,3 +2325,55 @@ msgstr ""
 #: src/services/bell_service.py:203
 msgid "System"
 msgstr ""
+
+#: src/views/hosts_view.py
+msgid "Card Color"
+msgstr ""
+
+#: src/views/hosts_view.py
+msgid "Hex Color (#RRGGBB)"
+msgstr ""
+
+#: src/views/hosts_view.py
+msgid "Auto (Auth Type)"
+msgstr ""
+
+#: src/views/hosts_view.py
+msgid "Blue"
+msgstr ""
+
+#: src/views/hosts_view.py
+msgid "Teal"
+msgstr ""
+
+#: src/views/hosts_view.py
+msgid "Green"
+msgstr ""
+
+#: src/views/hosts_view.py
+msgid "Yellow"
+msgstr ""
+
+#: src/views/hosts_view.py
+msgid "Orange"
+msgstr ""
+
+#: src/views/hosts_view.py
+msgid "Red"
+msgstr ""
+
+#: src/views/hosts_view.py
+msgid "Pink"
+msgstr ""
+
+#: src/views/hosts_view.py
+msgid "Purple"
+msgstr ""
+
+#: src/views/hosts_view.py
+msgid "Slate"
+msgstr ""
+
+#: src/views/hosts_view.py
+msgid "Custom"
+msgstr ""

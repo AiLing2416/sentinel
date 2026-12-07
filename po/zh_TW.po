@@ -2589,9 +2589,6 @@ msgstr "同步失敗：{e}"
 #~ msgid "Please restart the application for language changes to take effect."
 #~ msgstr "請重啟應用程式以使語言更改生效。"
 
-#~ msgid "Custom"
-#~ msgstr "自訂"
-
 #~ msgid "Presets"
 #~ msgstr "預設"
 
@@ -2707,5 +2704,44 @@ msgstr "使用者"
 
 msgid "System"
 msgstr "系統"
+
+msgid "Card Color"
+msgstr "卡片色條顏色"
+
+msgid "Hex Color (#RRGGBB)"
+msgstr "Hex 色號 (#RRGGBB)"
+
+msgid "Auto (Auth Type)"
+msgstr "自動（跟隨憑證類型）"
+
+msgid "Blue"
+msgstr "藍色"
+
+msgid "Teal"
+msgstr "青色"
+
+msgid "Green"
+msgstr "綠色"
+
+msgid "Yellow"
+msgstr "黃色"
+
+msgid "Orange"
+msgstr "橙色"
+
+msgid "Red"
+msgstr "紅色"
+
+msgid "Pink"
+msgstr "粉色"
+
+msgid "Purple"
+msgstr "紫色"
+
+msgid "Slate"
+msgstr "灰藍色"
+
+msgid "Custom"
+msgstr "自訂"
 
 

@@ -46,6 +46,9 @@ _IPV6_RE = re.compile(r'^([0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}$')
 # Path traversal patterns
 _PATH_TRAVERSAL = re.compile(r'(\.\./|\.\.\\|%2e%2e)', re.IGNORECASE)
 
+# Valid 6-digit hex color (#RRGGBB)
+_HEX_COLOR_RE = re.compile(r'^#[0-9a-fA-F]{6}$')
+
 
 class ValidationError(ValueError):
     """Raised when model data fails validation."""
@@ -121,6 +124,24 @@ def validate_name(value: str) -> str:
     return value
 
 
+def validate_color(value: str | None) -> str | None:
+    """Validate and normalize an optional hex color string (#rrggbb)."""
+    if value is None:
+        return None
+
+    value = value.strip()
+    if not value:
+        return None
+
+    if not value.startswith("#") and len(value) == 6:
+        value = f"#{value}"
+
+    if not _HEX_COLOR_RE.match(value):
+        raise ValidationError(f"Invalid hex color: {value!r} (expected #RRGGBB)")
+
+    return value.lower()
+
+
 # ── Connection Model ──────────────────────────────────────────
 
 @dataclass
@@ -148,6 +169,7 @@ class Connection:
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     agent_forwarding: bool = False
     sort_order: int = 0
+    color: str | None = None
 
     def validate(self) -> None:
         """Validate all fields. Raises ValidationError on failure."""
@@ -155,6 +177,7 @@ class Connection:
         self.hostname = validate_hostname(self.hostname)
         self.port = validate_port(self.port)
         self.username = validate_username(self.username)
+        self.color = validate_color(self.color)
         if self.jump_host_id and self.jump_host_id == self.id:
             raise ValidationError("A connection cannot be its own jump host.")
 
@@ -178,6 +201,7 @@ class Connection:
             "created_at": self.created_at.isoformat(),
             "agent_forwarding": int(self.agent_forwarding),
             "sort_order": self.sort_order,
+            "color": self.color,
         }
 
     @classmethod
@@ -209,6 +233,7 @@ class Connection:
             ),
             agent_forwarding=bool(data.get("agent_forwarding", 0)),
             sort_order=data.get("sort_order", 0),
+            color=data.get("color") or None,
         )
 
     def __repr__(self) -> str:

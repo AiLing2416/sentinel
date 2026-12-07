@@ -13,7 +13,7 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
 
 from db.database import Database, ValidationError
-from models.connection import Connection, AuthMethod
+from models.connection import Connection, AuthMethod, validate_color
 from services.vault_manager import VaultManager
 from utils.secure import SecureBytes
 
@@ -92,7 +92,28 @@ class HostCard(Gtk.FlowBoxChild):
 
         self.outer_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.outer_box.add_css_class("host-card-v2")
-        self.outer_box.add_css_class(self._AUTH_STRIPE.get(auth_val, "auth-stripe-key"))
+        self._color_provider: Gtk.CssProvider | None = None
+        stripe_color = None
+        if connection.color:
+            try:
+                stripe_color = validate_color(connection.color)
+            except ValidationError:
+                stripe_color = None
+
+        if stripe_color:
+            self.outer_box.add_css_class("custom-stripe")
+            provider = Gtk.CssProvider()
+            provider.load_from_data(
+                f".host-card-v2.custom-stripe {{ "
+                f"background-image: linear-gradient(90deg, {stripe_color}, {stripe_color}); "
+                f"}}".encode("utf-8")
+            )
+            self.outer_box.get_style_context().add_provider(
+                provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1
+            )
+            self._color_provider = provider
+        else:
+            self.outer_box.add_css_class(self._AUTH_STRIPE.get(auth_val, "auth-stripe-key"))
         self.outer_box.set_size_request(210, -1)
         self.outer_box.set_halign(Gtk.Align.FILL)
         self.set_child(self.outer_box)
@@ -201,6 +222,23 @@ class HostsPage(Gtk.Box):
         self._editing_conn: Connection | None = None
         self._vault_sel_name_val: str = ""
         self._last_selected_card = None
+        self._updating_color_ui: bool = False
+        self._color_swatch_provider: Gtk.CssProvider | None = None
+
+        # Preset card stripe colors: (display label, hex or None for Auto / "custom" sentinel)
+        self._color_presets: list[tuple[str, str | None]] = [
+            (_("Auto (Auth Type)"), None),
+            (_("Blue"), "#3584e4"),
+            (_("Teal"), "#2190a4"),
+            (_("Green"), "#33d17a"),
+            (_("Yellow"), "#f6d32d"),
+            (_("Orange"), "#ff7800"),
+            (_("Red"), "#e01b24"),
+            (_("Pink"), "#d56199"),
+            (_("Purple"), "#9141ac"),
+            (_("Slate"), "#6f8396"),
+            (_("Custom"), "custom"),
+        ]
 
         self._build_ui()
         self.refresh()
@@ -461,6 +499,27 @@ class HostsPage(Gtk.Box):
 
         form_box.append(auth_group)
 
+        # ─── Appearance group ───
+        appearance_group = Adw.PreferencesGroup(title=_("Appearance"))
+        appearance_group.add_css_class("editor-page")
+
+        color_labels = Gtk.StringList.new([label for label, _ in self._color_presets])
+        self._color_row = Adw.ComboRow(title=_("Card Color"), model=color_labels)
+        self._color_swatch = Gtk.Box()
+        self._color_swatch.add_css_class("color-swatch-preview")
+        self._color_swatch.set_valign(Gtk.Align.CENTER)
+        self._color_swatch.set_visible(False)
+        self._color_row.add_suffix(self._color_swatch)
+        self._color_row.connect("notify::selected", self._on_color_preset_changed)
+        appearance_group.add(self._color_row)
+
+        self._hex_color_row = Adw.EntryRow(title=_("Hex Color (#RRGGBB)"))
+        self._hex_color_row.connect("changed", self._on_hex_color_changed)
+        self._hex_color_row.set_visible(False)
+        appearance_group.add(self._hex_color_row)
+
+        form_box.append(appearance_group)
+
         # ─── Notes group ───
         notes_group = Adw.PreferencesGroup(title=_("Notes"))
         notes_group.add_css_class("editor-page")
@@ -501,6 +560,114 @@ class HostsPage(Gtk.Box):
         
         self._password_row.set_visible(method == AuthMethod.PASSWORD)
         self._vault_row.set_visible(method == AuthMethod.VAULT)
+
+    def _update_color_swatch(self, hex_color: str | None) -> None:
+        """Update the preview swatch beside the color dropdown."""
+        if not hex_color:
+            self._color_swatch.set_visible(False)
+            return
+
+        ctx = self._color_swatch.get_style_context()
+        if self._color_swatch_provider is not None:
+            ctx.remove_provider(self._color_swatch_provider)
+
+        provider = Gtk.CssProvider()
+        provider.load_from_data(
+            f".color-swatch-preview {{ background-color: {hex_color}; }}".encode("utf-8")
+        )
+        ctx.add_provider(provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+        self._color_swatch_provider = provider
+        self._color_swatch.set_visible(True)
+
+    def _on_color_preset_changed(self, *_args) -> None:
+        """Sync Hex entry and swatch when the color dropdown changes."""
+        if self._updating_color_ui:
+            return
+        idx = self._color_row.get_selected()
+        if idx >= len(self._color_presets):
+            return
+        _, value = self._color_presets[idx]
+
+        self._updating_color_ui = True
+        try:
+            if value is None:
+                self._hex_color_row.set_text("")
+                self._hex_color_row.set_visible(False)
+                self._update_color_swatch(None)
+            elif value == "custom":
+                self._hex_color_row.set_visible(True)
+                current = self._hex_color_row.get_text().strip()
+                try:
+                    valid = validate_color(current)
+                except ValidationError:
+                    valid = None
+                self._update_color_swatch(valid)
+            else:
+                self._hex_color_row.set_text(value)
+                self._hex_color_row.set_visible(True)
+                self._update_color_swatch(value)
+        finally:
+            self._updating_color_ui = False
+
+    def _on_hex_color_changed(self, *_args) -> None:
+        """Sync dropdown selection and swatch when user edits the Hex field."""
+        if self._updating_color_ui:
+            return
+        text = self._hex_color_row.get_text().strip()
+        try:
+            normalized = validate_color(text)
+        except ValidationError:
+            self._update_color_swatch(None)
+            return
+
+        self._updating_color_ui = True
+        try:
+            if normalized is None:
+                self._update_color_swatch(None)
+                return
+
+            matched_idx = None
+            for i, (_, val) in enumerate(self._color_presets):
+                if val == normalized:
+                    matched_idx = i
+                    break
+
+            custom_idx = len(self._color_presets) - 1
+            target_idx = matched_idx if matched_idx is not None else custom_idx
+            if self._color_row.get_selected() != target_idx:
+                self._color_row.set_selected(target_idx)
+            self._update_color_swatch(normalized)
+        finally:
+            self._updating_color_ui = False
+
+    def _set_editor_color(self, color: str | None) -> None:
+        """Populate color dropdown, Hex entry, and swatch for the editor."""
+        self._updating_color_ui = True
+        try:
+            if not color:
+                self._color_row.set_selected(0)
+                self._hex_color_row.set_text("")
+                self._hex_color_row.set_visible(False)
+                self._update_color_swatch(None)
+                return
+
+            normalized = color.strip().lower()
+            matched_idx = None
+            for i, (_, val) in enumerate(self._color_presets):
+                if val == normalized:
+                    matched_idx = i
+                    break
+
+            custom_idx = len(self._color_presets) - 1
+            self._color_row.set_selected(matched_idx if matched_idx is not None else custom_idx)
+            self._hex_color_row.set_text(normalized)
+            self._hex_color_row.set_visible(True)
+            try:
+                self._update_color_swatch(validate_color(normalized))
+            except ValidationError:
+                self._update_color_swatch(None)
+        finally:
+            self._updating_color_ui = False
 
     def _update_vault_label(self, item_id: str | None, name: str = "") -> None:
         self._vault_sel_id_val = item_id
@@ -652,6 +819,7 @@ class HostsPage(Gtk.Box):
 
                 _fetch_vault_item_name(connection.vault_item_id)
             self._notes_row.set_text(connection.notes or "")
+            self._set_editor_color(connection.color)
         else:
             self._editor_title.set_label(_("New Connection"))
             self._name_row.set_text("")
@@ -665,6 +833,7 @@ class HostsPage(Gtk.Box):
             self._password_row.set_text("")
             self._update_vault_label(None)
             self._notes_row.set_text("")
+            self._set_editor_color(None)
 
         self._on_auth_changed()
         self._right_clamp.set_visible(True)
@@ -685,6 +854,18 @@ class HostsPage(Gtk.Box):
                 if 0 <= kc_idx < len(self._keychain_keys):
                     k_path = f"keychain:{self._keychain_keys[kc_idx]['id']}"
 
+        # Determine card stripe color
+        color_idx = self._color_row.get_selected()
+        selected_color_val = (
+            self._color_presets[color_idx][1]
+            if color_idx < len(self._color_presets)
+            else None
+        )
+        if selected_color_val is None:
+            card_color = None
+        else:
+            card_color = self._hex_color_row.get_text().strip() or None
+
         if is_edit and self._editing_conn:
             conn = self._editing_conn
             conn.name = self._name_row.get_text()
@@ -696,6 +877,7 @@ class HostsPage(Gtk.Box):
             conn.vault_item_id = self._vault_sel_id_val
             conn.vault_item_name = self._vault_sel_name_val
             conn.notes = self._notes_row.get_text()
+            conn.color = card_color
         else:
             conn = Connection(
                 name=self._name_row.get_text(),
@@ -707,6 +889,7 @@ class HostsPage(Gtk.Box):
                 vault_item_id=self._vault_sel_id_val,
                 vault_item_name=self._vault_sel_name_val,
                 notes=self._notes_row.get_text(),
+                color=card_color,
             )
 
         logger.info(f"on_save: saving connection: is_edit={is_edit}, id={conn.id}, name={conn.name}, host={conn.hostname}")

@@ -52,7 +52,8 @@ CREATE TABLE IF NOT EXISTS connections (
     last_connected TEXT,
     created_at    TEXT NOT NULL,
     agent_forwarding INTEGER DEFAULT 0,
-    sort_order    INTEGER DEFAULT 0
+    sort_order    INTEGER DEFAULT 0,
+    color         TEXT
 );
 
 CREATE TABLE IF NOT EXISTS forward_rules (
@@ -126,6 +127,9 @@ class Database:
             if "agent_forwarding" not in cols:
                 self._conn.execute("ALTER TABLE connections ADD COLUMN agent_forwarding INTEGER DEFAULT 0")
                 self._conn.commit()
+            if "color" not in cols:
+                self._conn.execute("ALTER TABLE connections ADD COLUMN color TEXT")
+                self._conn.commit()
             cols_fr = [col["name"] for col in self._conn.execute("PRAGMA table_info(forward_rules)").fetchall()]
             if "auto_start" not in cols_fr:
                 self._conn.execute("ALTER TABLE forward_rules ADD COLUMN auto_start INTEGER DEFAULT 0")
@@ -194,11 +198,11 @@ class Database:
                 """INSERT OR REPLACE INTO connections (
                     id, name, hostname, port, username, auth_method, key_path, 
                     vault_item_id, jump_host_id, group_id, os_id, notes, 
-                    last_connected, created_at, agent_forwarding, sort_order
+                    last_connected, created_at, agent_forwarding, sort_order, color
                 ) VALUES (
                     :id, :name, :hostname, :port, :username, :auth_method, :key_path,
                     :vault_item_id, :jump_host_id, :group_id, :os_id, :notes,
-                    :last_connected, :created_at, :agent_forwarding, :sort_order
+                    :last_connected, :created_at, :agent_forwarding, :sort_order, :color
                 )""",
                 data,
             )
