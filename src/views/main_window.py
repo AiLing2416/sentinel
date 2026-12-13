@@ -837,12 +837,16 @@ class SentinelWindow(Adw.ApplicationWindow):
     def _copy_terminal(self) -> None:
         page = self._terminal_tab_view.tab_view.get_selected_page()
         if page:
-            page.get_child().copy_clipboard()
+            child = page.get_child()
+            if hasattr(child, "copy_clipboard"):
+                child.copy_clipboard()
 
     def _paste_terminal(self) -> None:
         page = self._terminal_tab_view.tab_view.get_selected_page()
         if page:
-            page.get_child().paste_clipboard()
+            child = page.get_child()
+            if hasattr(child, "paste_clipboard"):
+                child.paste_clipboard()
 
     # ── Toast / Dialog Alerts ─────────────────────────────────
 
