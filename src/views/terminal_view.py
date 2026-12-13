@@ -12,6 +12,7 @@ from typing import Callable, Any
 _ = gettext.gettext
 import gi
 import os
+import shlex
 import termios
 import time
 
@@ -129,6 +130,7 @@ class TerminalTab(Gtk.Box):
         ssh_service: SSHService,
         on_close: Callable[[], None] | None = None,
         on_os_detected: Callable[[str, str], None] | None = None,
+        initial_dir: str | None = None,
     ) -> None:
         super().__init__(orientation=Gtk.Orientation.VERTICAL)
 
@@ -137,6 +139,8 @@ class TerminalTab(Gtk.Box):
         self._ssh_service = ssh_service
         self._on_close = on_close
         self._on_os_detected = on_os_detected
+        self._initial_dir: str | None = initial_dir
+        self._initial_cd_timer_id: int = 0
         
         # State
         self._child_pid: int | None = None
@@ -926,6 +930,21 @@ class TerminalTab(Gtk.Box):
             return False
         GLib.timeout_add(250, _delayed_resize)
 
+        if self._initial_dir:
+            target_dir = self._initial_dir
+            self._initial_dir = None
+
+            def _send_initial_cd() -> bool:
+                self._initial_cd_timer_id = 0
+                if self._session_bridge:
+                    cmd = f"cd -- {shlex.quote(target_dir)}\n"
+                    self._session_bridge.write(cmd.encode("utf-8"))
+                return False
+
+            if self._initial_cd_timer_id:
+                GLib.source_remove(self._initial_cd_timer_id)
+            self._initial_cd_timer_id = GLib.timeout_add(250, _send_initial_cd)
+
     def _on_remote_error(self, msg: str) -> None:
         self._set_status(msg, persistent=True)
         self._show_reconnect_prompt()
@@ -1489,6 +1508,10 @@ class TerminalTab(Gtk.Box):
             GLib.source_remove(self._vte_resize_timer_id)
             self._vte_resize_timer_id = 0
 
+        if getattr(self, "_initial_cd_timer_id", 0):
+            GLib.source_remove(self._initial_cd_timer_id)
+            self._initial_cd_timer_id = 0
+
         self._clear_bell_flash()
             
         if hasattr(self, "_slave_fd") and self._slave_fd:
@@ -1569,13 +1592,19 @@ class TerminalTabView:
         terminal_tab._on_bell = _handle_bell
         terminal_tab._on_clear_bell_attention = _clear_attention
 
-    def open_ssh_tab(self, connection: Connection, on_os_detected: Callable | None = None) -> Any:
+    def open_ssh_tab(
+        self,
+        connection: Connection,
+        on_os_detected: Callable | None = None,
+        initial_dir: str | None = None,
+    ) -> Any:
         """Open an SSH terminal tab for a connection."""
         terminal_tab = TerminalTab(
             connection=connection,
             ssh_command=None,
             ssh_service=self._ssh_service,
             on_os_detected=on_os_detected,
+            initial_dir=initial_dir,
         )
 
         page = self._tab_view.append(terminal_tab)

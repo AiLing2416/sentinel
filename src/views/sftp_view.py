@@ -151,6 +151,7 @@ class SftpTab(Gtk.Box):
         self._is_flatpak = os.path.exists("/.flatpak-info")
 
         self._current_path = "."
+        self._home_path    = "."
         self._connected    = False
         self._history:       list[str] = []
         self._history_idx:   int       = -1
@@ -158,6 +159,8 @@ class SftpTab(Gtk.Box):
         self._edit_sessions: dict[str, EditSession] = {}   # keyed by local_path
         self._show_hidden  = False
         self._auto_sync    = True # Default to True for better UX
+        self._search_query = ""
+        self._context_terminal_dir: Optional[str] = None
 
         self._tasks: dict[str, SftpTask] = {}
         self._task_counter: int = 0
@@ -208,13 +211,18 @@ class SftpTab(Gtk.Box):
         self._run_async(self._backend.disconnect())
 
     def copy_clipboard(self) -> None:
-        """Copy the selected item's remote path (or current directory) to the clipboard."""
-        item = self._get_selected()
-        if item is not None:
-            path = os.path.join(self._current_path, item.name)
+        """Copy selected items' remote paths (or current directory) to the clipboard."""
+        items = self._get_selected_items()
+        if len(items) > 1:
+            paths = [os.path.join(self._current_path, it.name) for it in items]
+            self._copy_text_to_clipboard(
+                "\n".join(paths),
+                status_msg=_("Copied {n} paths").format(n=len(paths)),
+            )
+        elif len(items) == 1:
+            self._copy_text_to_clipboard(os.path.join(self._current_path, items[0].name))
         else:
-            path = self._current_path
-        self._copy_text_to_clipboard(path)
+            self._copy_text_to_clipboard(self._current_path)
 
     # ── UI construction ─────────────────────────────────────────────
 
@@ -239,6 +247,11 @@ class SftpTab(Gtk.Box):
         up_btn.set_tooltip_text(_("Parent directory (Alt+Up / Backspace)"))
         up_btn.connect("clicked", lambda _: self._go_parent())
         tb.append(up_btn)
+
+        home_btn = Gtk.Button(icon_name="user-home-symbolic")
+        home_btn.set_tooltip_text(_("Home directory (Alt+Home)"))
+        home_btn.connect("clicked", lambda _: self._go_home())
+        tb.append(home_btn)
 
         refresh_btn = Gtk.Button(icon_name="view-refresh-symbolic")
         refresh_btn.set_tooltip_text(_("Refresh (F5 / Ctrl+R)"))
@@ -269,6 +282,17 @@ class SftpTab(Gtk.Box):
         self._path_entry.connect("activate", lambda e: self._load_path(e.get_text()))
         tb.append(self._path_entry)
 
+        # Search toggle button
+        self._search_btn = Gtk.ToggleButton(icon_name="system-search-symbolic")
+        self._search_btn.set_tooltip_text(_("Search (Ctrl+F)"))
+        tb.append(self._search_btn)
+
+        # Open Terminal Here button
+        term_btn = Gtk.Button(icon_name="utilities-terminal-symbolic")
+        term_btn.set_tooltip_text(_("Open Terminal Here"))
+        term_btn.connect("clicked", lambda _: self._open_terminal_here(self._current_path))
+        tb.append(term_btn)
+
         # ── Tasks button (Right of address bar) ──
         self._build_tasks_ui(tb)
 
@@ -283,13 +307,35 @@ class SftpTab(Gtk.Box):
 
         self.append(tb)
 
+        # ── In-directory Search Bar ──
+        self._search_bar = Gtk.SearchBar()
+        self._search_bar.set_show_close_button(True)
+        self._search_entry = Gtk.SearchEntry()
+        self._search_entry.set_placeholder_text(_("Filter files in current folder…"))
+        self._search_entry.set_hexpand(True)
+        self._search_entry.connect("search-changed", self._on_search_changed)
+        self._search_entry.connect("stop-search", self._on_search_stopped)
+        self._search_bar.set_child(self._search_entry)
+        self._search_bar.connect_entry(self._search_entry)
+        self._search_bar.connect("notify::search-mode-enabled", self._on_search_mode_changed)
+        self._search_btn.bind_property(
+            "active",
+            self._search_bar,
+            "search-mode-enabled",
+            GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE,
+        )
+        self.append(self._search_bar)
+
         # ── File list ──
         self._cv = Gtk.ColumnView(hexpand=True, vexpand=True)
         self._cv.add_css_class("sftp-file-list")
 
-        # SortListModel wraps the raw store; SingleSelection sits on top of it
-        self._sort_model = Gtk.SortListModel.new(self._store, self._cv.get_sorter())
-        self._sel        = Gtk.SingleSelection(model=self._sort_model)
+        # Pipeline: _store -> _filter_model -> _sort_model -> _sel (MultiSelection)
+        self._filter       = Gtk.CustomFilter.new(self._filter_func)
+        self._filter_model = Gtk.FilterListModel.new(self._store, self._filter)
+        self._sort_model   = Gtk.SortListModel.new(self._filter_model, self._cv.get_sorter())
+        self._sel          = Gtk.MultiSelection(model=self._sort_model)
+        self._sel.connect("selection-changed", self._on_selection_changed)
         self._cv.set_model(self._sel)
         self._cv.connect("activate", self._on_row_activate)
 
@@ -311,10 +357,15 @@ class SftpTab(Gtk.Box):
 
         self.append(Gtk.ScrolledWindow(vexpand=True, child=self._cv))
 
-        # Right-click context menu
+        # Right-click context menus (item menu and blank-area directory menu)
         self._pop = Gtk.PopoverMenu.new_from_model(self._build_context_menu())
         self._pop.set_parent(self._cv)
         self._pop.set_has_arrow(False)
+
+        self._bg_pop = Gtk.PopoverMenu.new_from_model(self._build_bg_context_menu())
+        self._bg_pop.set_parent(self._cv)
+        self._bg_pop.set_has_arrow(False)
+
         gc = Gtk.GestureClick(button=Gdk.BUTTON_SECONDARY)
         gc.connect("pressed", self._on_right_click)
         self._cv.add_controller(gc)
@@ -370,26 +421,53 @@ class SftpTab(Gtk.Box):
         xfer_sec.append(_("Upload Files…"),  "sftp.upload-files")
         xfer_sec.append(_("Upload Folder…"), "sftp.upload-folder")
         m.append_section(None, xfer_sec)
+        term_sec = Gio.Menu()
+        term_sec.append(_("Open Terminal Here"), "sftp.open-terminal")
+        m.append_section(None, term_sec)
+        return m
+
+    def _build_bg_context_menu(self) -> Gio.Menu:
+        m = Gio.Menu()
+        create_sec = Gio.Menu()
+        create_sec.append(_("New File"),   "sftp.new-file")
+        create_sec.append(_("New Folder"), "sftp.new-folder")
+        m.append_section(None, create_sec)
+        xfer_sec = Gio.Menu()
+        xfer_sec.append(_("Upload Files…"),  "sftp.upload-files")
+        xfer_sec.append(_("Upload Folder…"), "sftp.upload-folder")
+        m.append_section(None, xfer_sec)
+        dir_sec = Gio.Menu()
+        dir_sec.append(_("Refresh"),            "sftp.refresh")
+        dir_sec.append(_("Copy Current Path"),  "sftp.copy-current-path")
+        dir_sec.append(_("Open Terminal Here"), "sftp.open-terminal")
+        m.append_section(None, dir_sec)
         return m
 
     def _register_actions(self) -> None:
         simple = [
-            ("open",          lambda *_: self._open_selected(use_chooser=False)),
-            ("open-with",     lambda *_: self._open_selected(use_chooser=True)),
-            ("copy-path",     lambda *_: self._copy_selected_path()),
-            ("rename",        lambda *_: self._rename_selected()),
-            ("remove",        lambda *_: self._remove_selected()),
-            ("download",      lambda *_: self._download_selected()),
-            ("sync-back",     lambda *_: self._sync_selected()),
-            ("upload-files",  lambda *_: self._upload_files()),
-            ("upload-folder", lambda *_: self._upload_folder()),
-            ("new-file",      lambda *_: self._new_entry(is_folder=False)),
-            ("new-folder",    lambda *_: self._new_entry(is_folder=True)),
+            ("open",              lambda *_: self._open_selected(use_chooser=False)),
+            ("open-with",         lambda *_: self._open_selected(use_chooser=True)),
+            ("copy-path",         lambda *_: self._copy_selected_path()),
+            ("copy-current-path", lambda *_: self._copy_current_path()),
+            ("rename",            lambda *_: self._rename_selected()),
+            ("remove",            lambda *_: self._remove_selected()),
+            ("download",          lambda *_: self._download_selected()),
+            ("sync-back",         lambda *_: self._sync_selected()),
+            ("upload-files",      lambda *_: self._upload_files()),
+            ("upload-folder",     lambda *_: self._upload_folder()),
+            ("new-file",          lambda *_: self._new_entry(is_folder=False)),
+            ("new-folder",        lambda *_: self._new_entry(is_folder=True)),
+            ("refresh",           lambda *_: self._refresh_current()),
+            ("open-terminal",     lambda *_: self._open_terminal_from_action()),
         ]
+        conn_required = {
+            "upload-files", "upload-folder", "new-file", "new-folder",
+            "refresh", "copy-current-path", "open-terminal",
+        }
         for name, cb in simple:
             act = Gio.SimpleAction.new(name, None)
             act.connect("activate", cb)
-            if name in ("upload-files", "upload-folder"):
+            if name in conn_required:
                 act.set_enabled(False)
             self._ag.add_action(act)
 
@@ -405,9 +483,9 @@ class SftpTab(Gtk.Box):
         controller = Gtk.ShortcutController.new()
         controller.set_propagation_phase(Gtk.PropagationPhase.BUBBLE)
 
-        def _wrap(func: Callable, *, ignore_in_path_entry: bool = False) -> Callable:
+        def _wrap(func: Callable, *, ignore_in_text_input: bool = False) -> Callable:
             def _cb(*_) -> bool:
-                if ignore_in_path_entry and self._is_path_entry_focused():
+                if ignore_in_text_input and self._is_text_input_focused():
                     return False
                 func()
                 return True
@@ -415,13 +493,16 @@ class SftpTab(Gtk.Box):
 
         shortcuts = [
             ("F2",                _wrap(self._rename_selected)),
-            ("Delete",            _wrap(self._remove_selected, ignore_in_path_entry=True)),
+            ("Delete",            _wrap(self._remove_selected, ignore_in_text_input=True)),
             ("F5",                _wrap(self._refresh_current)),
             ("<Control>r",        _wrap(self._refresh_current)),
             ("<Control>l",        _wrap(self._focus_path_entry)),
+            ("<Control>f",        _wrap(self._open_search)),
+            ("<Control>a",        _wrap(self._select_all, ignore_in_text_input=True)),
             ("<Control>h",        _wrap(lambda: self._ag.activate_action("show-hidden", None))),
-            ("BackSpace",         _wrap(self._go_parent, ignore_in_path_entry=True)),
+            ("BackSpace",         _wrap(self._go_parent, ignore_in_text_input=True)),
             ("<Alt>Up",           _wrap(self._go_parent)),
+            ("<Alt>Home",         _wrap(self._go_home)),
             ("<Alt>Left",         _wrap(lambda: self._navigate(-1))),
             ("<Alt>Right",        _wrap(lambda: self._navigate(1))),
             ("<Control><Shift>n", _wrap(lambda: self._new_entry(is_folder=True))),
@@ -435,23 +516,65 @@ class SftpTab(Gtk.Box):
 
         self.add_controller(controller)
 
-    def _is_path_entry_focused(self) -> bool:
+    def _is_text_input_focused(self) -> bool:
         root = self.get_root()
         if root is None:
             return False
         focus = root.get_focus()
-        return focus is not None and (
-            focus is self._path_entry or focus.is_ancestor(self._path_entry)
-        )
+        if focus is None:
+            return False
+        for widget in (self._path_entry, self._search_entry):
+            if focus is widget or focus.is_ancestor(widget):
+                return True
+        return False
 
     def _focus_path_entry(self) -> None:
         self._path_entry.grab_focus()
         self._path_entry.select_region(0, -1)
 
+    def _open_search(self) -> None:
+        self._search_bar.set_search_mode(True)
+        self._search_entry.grab_focus()
+        self._search_entry.select_region(0, -1)
+
+    def _select_all(self) -> None:
+        self._sel.select_all()
+
+    def _filter_func(self, item: SftpFile) -> bool:
+        if not self._search_query:
+            return True
+        return self._search_query in item.name.lower()
+
+    def _on_search_changed(self, entry: Gtk.SearchEntry) -> None:
+        new_query = entry.get_text().strip().lower()
+        if new_query == self._search_query:
+            return
+        self._search_query = new_query
+        self._filter.changed(Gtk.FilterChange.DIFFERENT)
+        self._update_status_counts()
+
+    def _on_search_stopped(self, _entry: Gtk.SearchEntry) -> None:
+        self._search_bar.set_search_mode(False)
+
+    def _on_search_mode_changed(self, bar: Gtk.SearchBar, _pspec: Any) -> None:
+        if not bar.get_search_mode():
+            if self._search_entry.get_text():
+                self._search_entry.set_text("")
+            if self._search_query:
+                self._search_query = ""
+                self._filter.changed(Gtk.FilterChange.DIFFERENT)
+                self._update_status_counts()
+            self._cv.grab_focus()
+
     def _go_parent(self) -> None:
         if not self._connected:
             return
         self._load_path(os.path.dirname(self._current_path))
+
+    def _go_home(self) -> None:
+        if not self._connected:
+            return
+        self._load_path(self._home_path or ".")
 
     def _refresh_current(self) -> None:
         if not self._connected:
@@ -472,6 +595,7 @@ class SftpTab(Gtk.Box):
         factory = Gtk.SignalListItemFactory()
         factory.connect("setup", setup_cb)
         factory.connect("bind",  bind_cb)
+        factory.connect("unbind", SftpTab._unbind_cell)
         col = Gtk.ColumnViewColumn(title=title, factory=factory)
         col.set_expand(expand)
         col.set_resizable(resizable)
@@ -480,6 +604,12 @@ class SftpTab(Gtk.Box):
         if sorter:
             col.set_sorter(sorter)
         return col
+
+    @staticmethod
+    def _unbind_cell(_f, li: Gtk.ListItem) -> None:
+        child = li.get_child()
+        if child is not None:
+            child._sftp_item = None
 
     # ── Cell setup / bind ───────────────────────────────────────────
 
@@ -508,7 +638,9 @@ class SftpTab(Gtk.Box):
         item: SftpFile = li.get_item()
         box = li.get_child()
         if not (item and box): return
-        
+
+        box._sftp_item = item
+
         # Explicit child lookup for robustness
         img = box.get_first_child()
         lbl = img.get_next_sibling() if img else None
@@ -618,7 +750,7 @@ class SftpTab(Gtk.Box):
             if page:
                 page.set_icon(Gio.ThemedIcon.new("folder-download-symbolic"))
         else:
-            self._status_lbl.set_label(_("{n} items").format(n=self._store.get_n_items()))
+            self._update_status_counts()
             if page:
                 page.set_icon(Gio.ThemedIcon.new("folder-symbolic"))
 
@@ -635,15 +767,23 @@ class SftpTab(Gtk.Box):
 
     @staticmethod
     def _setup_text_cell(_f, li: Gtk.ListItem) -> None:
-        li.set_child(Gtk.Label(xalign=0))
+        li.set_child(Gtk.Label(xalign=0, hexpand=True))
 
     @staticmethod
     def _bind_size_cell(_f, li: Gtk.ListItem) -> None:
-        li.get_child().set_text(li.get_item().size_str)
+        item = li.get_item()
+        child = li.get_child()
+        if item and child:
+            child._sftp_item = item
+            child.set_text(item.size_str)
 
     @staticmethod
     def _bind_mtime_cell(_f, li: Gtk.ListItem) -> None:
-        li.get_child().set_text(li.get_item().mtime_str)
+        item = li.get_item()
+        child = li.get_child()
+        if item and child:
+            child._sftp_item = item
+            child.set_text(item.mtime_str)
 
     # ── Sort ────────────────────────────────────────────────────────
 
@@ -1051,7 +1191,11 @@ class SftpTab(Gtk.Box):
 
     def _on_connected(self, cwd: str) -> None:
         self._connected = True
-        for name in ("upload-files", "upload-folder"):
+        self._home_path = cwd
+        for name in (
+            "upload-files", "upload-folder", "new-file", "new-folder",
+            "refresh", "copy-current-path", "open-terminal",
+        ):
             act = self._ag.lookup_action(name)
             if act:
                 act.set_enabled(True)
@@ -1082,6 +1226,14 @@ class SftpTab(Gtk.Box):
         self._run_async(_fetch())
 
     def _populate(self, entries: list, resolved: str) -> None:
+        if self._search_bar.get_search_mode():
+            self._search_bar.set_search_mode(False)
+        if self._search_entry.get_text():
+            self._search_entry.set_text("")
+        if self._search_query:
+            self._search_query = ""
+            self._filter.changed(Gtk.FilterChange.DIFFERENT)
+
         self._all_items = [SftpFile(**e) for e in entries]
         self._current_path = resolved
         self._path_entry.set_text(resolved)
@@ -1091,13 +1243,11 @@ class SftpTab(Gtk.Box):
 
     def _refresh_store(self) -> None:
         self._store.remove_all()
-        shown = 0
         for f in self._all_items:
             if not self._show_hidden and f.name.startswith("."):
                 continue
             self._store.append(f)
-            shown += 1
-        self._set_status(f"{shown} {_('items')}")
+        self._update_status_counts()
 
     def _push_history(self, path: str) -> None:
         if self._history_idx >= 0 and self._history[self._history_idx] == path:
@@ -1113,16 +1263,44 @@ class SftpTab(Gtk.Box):
             self._history_idx = idx
             self._load_path(self._history[idx])
 
-    # ── Selection helper ────────────────────────────────────────────
+    # ── Selection helpers ───────────────────────────────────────────
+
+    def _get_selected_items(self) -> list[SftpFile]:
+        """Return all currently selected SftpFile items in visual order.
+
+        IMPORTANT: queries _sort_model (the filtered/sorted view), not the raw
+        _store, so positions match the visual row order.
+        """
+        bitset = self._sel.get_selection()
+        if bitset is None or bitset.is_empty():
+            return []
+        size = bitset.get_size()
+        items: list[SftpFile] = []
+        for i in range(size):
+            pos = bitset.get_nth(i)
+            item = self._sort_model.get_item(pos)
+            if item is not None:
+                items.append(item)
+        return items
 
     def _get_selected(self) -> Optional[SftpFile]:
-        """Return the currently selected SftpFile, or None.
+        """Return the first currently selected SftpFile, or None."""
+        items = self._get_selected_items()
+        return items[0] if items else None
 
-        IMPORTANT: queries _sort_model (the sorted view), not the raw _store,
-        so the position matches the visual row order.
-        """
-        pos = self._sel.get_selected()
-        return self._sort_model.get_item(pos) if pos != Gtk.INVALID_LIST_POSITION else None
+    def _on_selection_changed(self, *_args: Any) -> None:
+        self._update_status_counts()
+
+    def _update_status_counts(self) -> None:
+        total = self._sort_model.get_n_items()
+        bitset = self._sel.get_selection()
+        sel_count = bitset.get_size() if bitset is not None else 0
+        if sel_count > 0:
+            self._set_status(
+                _("{total} items ({n} selected)").format(total=total, n=sel_count)
+            )
+        else:
+            self._set_status(_("{total} items").format(total=total))
 
     # ── Row activation (double-click / Enter) ──────────────────────
 
@@ -1133,37 +1311,90 @@ class SftpTab(Gtk.Box):
         if item.is_dir:
             self._load_path(os.path.join(self._current_path, item.name))
         else:
-            self._open_selected(use_chooser=False)
+            self._run_async(self._do_edit(item, use_chooser=False))
 
     # ── Right-click ─────────────────────────────────────────────────
 
-    def _on_right_click(self, _g, _n, x: float, y: float) -> None:
-        item = self._get_selected()
-        has = item is not None
-        can_sync = False
-        if has and not item.is_dir:
-            full_path = os.path.join(self._current_path, item.name)
-            # Find if this remote path has an active edit session
-            for session in self._edit_sessions.values():
-                if session.remote_path == full_path:
-                    can_sync = True
-                    break
+    def _find_row_at(self, x: float, y: float) -> tuple[Optional[SftpFile], int]:
+        """Return (SftpFile, position) under (x, y) in _cv, or (None, INVALID)."""
+        widget = self._cv.pick(x, y, Gtk.PickFlags.DEFAULT)
+        while widget is not None and widget is not self._cv:
+            item = getattr(widget, "_sftp_item", None)
+            if item is None and widget.get_css_name() == "cell":
+                child = widget.get_first_child()
+                if child is not None:
+                    item = getattr(child, "_sftp_item", None)
+            if item is not None:
+                n = self._sort_model.get_n_items()
+                for i in range(n):
+                    if self._sort_model.get_item(i) is item:
+                        return item, i
+                return item, Gtk.INVALID_LIST_POSITION
+            widget = widget.get_parent()
+        return None, Gtk.INVALID_LIST_POSITION
 
-        for name in ("open", "open-with", "copy-path", "rename", "remove", "download", "sync-back"):
-            act = self._ag.lookup_action(name)
-            if act:
-                if name == "sync-back":
-                    act.set_enabled(can_sync)
-                else:
-                    act.set_enabled(has)
-        for name in ("upload-files", "upload-folder"):
-            act = self._ag.lookup_action(name)
-            if act:
-                act.set_enabled(self._connected)
+    def _on_right_click(self, _g, _n, x: float, y: float) -> None:
         r = Gdk.Rectangle()
         r.x, r.y, r.width, r.height = int(x), int(y), 1, 1
-        self._pop.set_pointing_to(r)
-        self._pop.popup()
+
+        clicked_item, pos = self._find_row_at(x, y)
+        if clicked_item is not None and pos != Gtk.INVALID_LIST_POSITION:
+            # Preserve multi-selection when right-clicking an already-selected row;
+            # otherwise select only the clicked row.
+            if not self._sel.is_selected(pos):
+                self._sel.select_item(pos, True)
+
+            selected = self._get_selected_items()
+            has = len(selected) > 0
+            single = len(selected) == 1
+            single_file = single and not selected[0].is_dir
+            single_dir = single and selected[0].is_dir
+
+            can_sync = False
+            if single_file:
+                full_path = os.path.join(self._current_path, selected[0].name)
+                for session in self._edit_sessions.values():
+                    if session.remote_path == full_path:
+                        can_sync = True
+                        break
+
+            self._context_terminal_dir = (
+                os.path.join(self._current_path, selected[0].name)
+                if single_dir
+                else None
+            )
+
+            enabled_map = {
+                "open":          single,
+                "open-with":     single_file,
+                "rename":        single,
+                "sync-back":     can_sync,
+                "copy-path":     has,
+                "remove":        has,
+                "download":      has,
+                "upload-files":  self._connected,
+                "upload-folder": self._connected,
+                "open-terminal": self._connected,
+            }
+            for name, enabled in enabled_map.items():
+                act = self._ag.lookup_action(name)
+                if act:
+                    act.set_enabled(enabled)
+
+            self._pop.set_pointing_to(r)
+            self._pop.popup()
+        else:
+            self._context_terminal_dir = None
+            for name in (
+                "new-file", "new-folder", "upload-files", "upload-folder",
+                "refresh", "copy-current-path", "open-terminal",
+            ):
+                act = self._ag.lookup_action(name)
+                if act:
+                    act.set_enabled(self._connected)
+
+            self._bg_pop.set_pointing_to(r)
+            self._bg_pop.popup()
 
     # ── Open / Edit ─────────────────────────────────────────────────
 
@@ -1259,8 +1490,13 @@ class SftpTab(Gtk.Box):
         chooser.present()
 
     def _open_selected(self, use_chooser: bool) -> None:
-        item = self._get_selected()
-        if item is None or item.is_dir:
+        selected = self._get_selected_items()
+        if len(selected) != 1:
+            return
+        item = selected[0]
+        if item.is_dir:
+            if not use_chooser:
+                self._load_path(os.path.join(self._current_path, item.name))
             return
         self._run_async(self._do_edit(item, use_chooser=use_chooser))
 
@@ -1548,9 +1784,10 @@ class SftpTab(Gtk.Box):
 
     def _sync_selected(self) -> None:
         """Manually trigger sync-back for the selected item."""
-        item = self._get_selected()
-        if item is None or item.is_dir:
+        selected = self._get_selected_items()
+        if len(selected) != 1 or selected[0].is_dir:
             return
+        item = selected[0]
         full_path = os.path.join(self._current_path, item.name)
         for local_path, session in self._edit_sessions.items():
             if session.remote_path == full_path:
@@ -1559,18 +1796,59 @@ class SftpTab(Gtk.Box):
 
     # ── Clipboard ────────────────────────────────────────────────────
 
-    def _copy_text_to_clipboard(self, text: str) -> None:
+    def _copy_text_to_clipboard(self, text: str, status_msg: str | None = None) -> None:
         display = Gdk.Display.get_default()
         if display is not None:
             display.get_clipboard().set(text)
-            self._set_status(_("Copied: {path}").format(path=text))
+            self._set_status(status_msg or _("Copied: {path}").format(path=text))
 
     def _copy_selected_path(self) -> None:
-        item = self._get_selected()
-        if item is None:
+        items = self._get_selected_items()
+        if not items:
             return
-        full_path = os.path.join(self._current_path, item.name)
-        self._copy_text_to_clipboard(full_path)
+        if len(items) == 1:
+            full_path = os.path.join(self._current_path, items[0].name)
+            self._copy_text_to_clipboard(full_path)
+        else:
+            paths = [os.path.join(self._current_path, it.name) for it in items]
+            self._copy_text_to_clipboard(
+                "\n".join(paths),
+                status_msg=_("Copied {n} paths").format(n=len(paths)),
+            )
+
+    def _copy_current_path(self) -> None:
+        self._copy_text_to_clipboard(self._current_path)
+
+    # ── Open Terminal Here ───────────────────────────────────────────
+
+    def _find_terminal_tab_view(self) -> Any | None:
+        root = self.get_root()
+        if root is not None and hasattr(root, "_terminal_tab_view"):
+            return root._terminal_tab_view
+        parent = self.get_parent()
+        while parent is not None:
+            if hasattr(parent, "open_ssh_tab"):
+                return parent
+            if hasattr(parent, "_terminal_tab_view"):
+                return parent._terminal_tab_view
+            parent = parent.get_parent()
+        return None
+
+    def _open_terminal_from_action(self) -> None:
+        target_dir = self._context_terminal_dir or self._current_path
+        self._context_terminal_dir = None
+        self._open_terminal_here(target_dir)
+
+    def _open_terminal_here(self, target_dir: str | None = None) -> None:
+        if not self._connected:
+            return
+        tab_view = self._find_terminal_tab_view()
+        if tab_view is None:
+            logger.warning("SftpTab: Could not locate TerminalTabView for Open Terminal Here")
+            return
+        dest = target_dir or self._current_path
+        initial_dir = dest if dest and dest != "." else None
+        tab_view.open_ssh_tab(self._conn, initial_dir=initial_dir)
 
     # ── Upload (FileDialog) ─────────────────────────────────────────
 
@@ -1642,9 +1920,10 @@ class SftpTab(Gtk.Box):
     # ── Rename ──────────────────────────────────────────────────────
 
     def _rename_selected(self) -> None:
-        item = self._get_selected()
-        if item is None:
+        selected = self._get_selected_items()
+        if len(selected) != 1:
             return
+        item = selected[0]
         from views.dialogs import prompt_entry
         prompt_entry(
             self.get_root(), _("Rename"), item.name, item.name, _("New name"),
@@ -1666,38 +1945,84 @@ class SftpTab(Gtk.Box):
     # ── Remove ──────────────────────────────────────────────────────
 
     def _remove_selected(self) -> None:
-        item = self._get_selected()
-        if item is None:
+        items = self._get_selected_items()
+        if not items:
             return
+        has_dir = any(it.is_dir for it in items)
+        if len(items) == 1:
+            item = items[0]
+            if item.is_dir:
+                body = _('Remove folder "{name}" and all of its contents?').format(
+                    name=item.name
+                )
+            else:
+                body = item.name
+        else:
+            if has_dir:
+                body = _(
+                    "Remove {n} items? Selected folders and their contents will also be removed."
+                ).format(n=len(items))
+            else:
+                body = _("Remove {n} items?").format(n=len(items))
+
         from views.dialogs import prompt_confirmation
         prompt_confirmation(
-            self.get_root(), _("Remove"), item.name, _("Remove"), True,
-            lambda yes: self._run_async(self._do_remove(item)) if yes else None,
+            self.get_root(), _("Remove"), body, _("Remove"), True,
+            lambda yes: self._run_async(self._do_remove_items(items)) if yes else None,
         )
 
-    async def _do_remove(self, item: SftpFile) -> None:
-        path = os.path.join(self._current_path, item.name)
+    async def _do_remove_items(self, items: list[SftpFile]) -> None:
         GLib.idle_add(lambda: self._set_loading(True, _("Removing…")))
-        try:
-            await self._backend.remove(path, item.is_dir)
+        errors: list[str] = []
+        for item in items:
+            path = os.path.join(self._current_path, item.name)
+            try:
+                await self._backend.remove(path, item.is_dir)
+            except Exception as exc:
+                msg = str(exc)
+                logger.error("remove failed for %s: %s", path, msg)
+                errors.append(f"{item.name}: {msg}")
+
+        if errors and len(errors) == len(items):
+            err_summary = "; ".join(errors)
+            GLib.idle_add(lambda m=err_summary: self._set_loading(False, m))
+        else:
             GLib.idle_add(lambda: self._load_path(self._current_path))
-        except Exception as exc:
-            msg = str(exc)
-            logger.error("remove failed: %s", msg)
-            GLib.idle_add(lambda: self._set_loading(False, msg))
 
     # ── Download ────────────────────────────────────────────────────
 
     def _download_selected(self) -> None:
-        item = self._get_selected()
-        if item is None:
+        items = self._get_selected_items()
+        if not items:
             return
         dlg = Gtk.FileDialog()
-        if item.is_dir:
-            dlg.select_folder(self.get_root(), None, self._on_folder_chosen, item)
+        if len(items) == 1:
+            item = items[0]
+            if item.is_dir:
+                dlg.select_folder(self.get_root(), None, self._on_folder_chosen, item)
+            else:
+                dlg.set_initial_name(item.name)
+                dlg.save(self.get_root(), None, self._on_save_chosen, item)
         else:
-            dlg.set_initial_name(item.name)
-            dlg.save(self.get_root(), None, self._on_save_chosen, item)
+            dlg.set_title(_("Download {n} Items to Folder").format(n=len(items)))
+            dlg.select_folder(
+                self.get_root(), None, self._on_batch_download_folder_chosen, items
+            )
+
+    def _on_batch_download_folder_chosen(
+        self, dlg: Gtk.FileDialog, result: Gio.AsyncResult, items: list[SftpFile]
+    ) -> None:
+        try:
+            gfile = dlg.select_folder_finish(result)
+        except Exception:
+            return
+        if not (gfile and gfile.get_path()):
+            return
+        dest_dir = gfile.get_path()
+        for item in items:
+            remote = os.path.join(self._current_path, item.name)
+            dest = os.path.join(dest_dir, item.name)
+            self._run_async(self._do_download(remote, dest, item.name))
 
     def _on_save_chosen(
         self, dlg: Gtk.FileDialog, result: Gio.AsyncResult, item: SftpFile

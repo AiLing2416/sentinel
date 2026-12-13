@@ -149,12 +149,29 @@ class SftpService:
             await self._sftp.rename(old_path, new_path)
 
     async def remove(self, path: str, is_dir: bool) -> None:
-        """Remove a remote file or directory (non-recursive for directories)."""
+        """Remove a remote file or directory (recursively for directories)."""
         async with self._ctrl_lock:
             if is_dir:
-                await self._sftp.rmdir(path)
+                if hasattr(self._sftp, "rmtree"):
+                    await self._sftp.rmtree(path)
+                else:
+                    await self._rmtree_fallback(path)
             else:
                 await self._sftp.remove(path)
+
+    async def _rmtree_fallback(self, path: str) -> None:
+        """Recursively remove a remote directory when SFTPClient.rmtree is unavailable."""
+        entries = await self._sftp.readdir(path)
+        for item in entries:
+            if item.filename in (".", ".."):
+                continue
+            child = path.rstrip("/") + "/" + item.filename
+            perms = item.attrs.permissions or 0
+            if stat.S_ISDIR(perms):
+                await self._rmtree_fallback(child)
+            else:
+                await self._sftp.remove(child)
+        await self._sftp.rmdir(path)
 
     # ── Bulk transfers ───────────────────────────────────────────────
 
