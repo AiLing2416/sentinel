@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import shlex
 import stat
 from typing import Any, Callable, Sequence
 
@@ -18,7 +19,7 @@ from services.ssh_service import SSHService
 logger = logging.getLogger(__name__)
 
 # Type for file entries returned by list_dir
-FileEntry = dict[str, Any]  # name, size, mtime, is_dir, permissions, uid, gid
+FileEntry = dict[str, Any]  # name, size, mtime, is_dir, permissions, uid, gid, is_symlink, symlink_target, is_broken_symlink
 
 # Progress callback: (bytes_done, total_bytes, filename)
 ProgressCallback = Callable[[int, int, str], None]
@@ -108,20 +109,47 @@ class SftpService:
             resolved = await self._sftp.realpath(path)
             raw = await self._sftp.readdir(resolved)
 
-        entries: list[FileEntry] = []
-        for item in raw:
-            if item.filename in (".", ".."):
-                continue
-            perms = item.attrs.permissions or 0
-            entries.append({
-                "name":        item.filename,
-                "size":        item.attrs.size or 0,
-                "mtime":       int(item.attrs.mtime or 0),
-                "is_dir":      stat.S_ISDIR(perms),
-                "permissions": perms,
-                "uid":         item.attrs.uid or 0,
-                "gid":         item.attrs.gid or 0,
-            })
+            entries: list[FileEntry] = []
+            for item in raw:
+                if item.filename in (".", ".."):
+                    continue
+                perms = item.attrs.permissions or 0
+                is_symlink = stat.S_ISLNK(perms)
+                symlink_target = ""
+                is_broken_symlink = False
+                is_dir = stat.S_ISDIR(perms)
+
+                if is_symlink:
+                    full_path = resolved.rstrip("/") + "/" + item.filename
+                    try:
+                        raw_target = await self._sftp.readlink(full_path)
+                        if isinstance(raw_target, bytes):
+                            symlink_target = raw_target.decode("utf-8", errors="replace")
+                        else:
+                            symlink_target = str(raw_target)
+                    except Exception:
+                        symlink_target = ""
+
+                    try:
+                        target_attrs = await self._sftp.stat(full_path)
+                        is_dir = stat.S_ISDIR(target_attrs.permissions or 0)
+                        is_broken_symlink = False
+                    except Exception:
+                        is_dir = False
+                        is_broken_symlink = True
+
+                entries.append({
+                    "name":              item.filename,
+                    "size":              item.attrs.size or 0,
+                    "mtime":             int(item.attrs.mtime or 0),
+                    "is_dir":            is_dir,
+                    "permissions":       perms,
+                    "uid":               item.attrs.uid or 0,
+                    "gid":               item.attrs.gid or 0,
+                    "is_symlink":        is_symlink,
+                    "symlink_target":    symlink_target,
+                    "is_broken_symlink": is_broken_symlink,
+                })
 
         entries.sort(key=lambda e: (not e["is_dir"], e["name"].lower()))
         return entries, resolved
@@ -148,10 +176,143 @@ class SftpService:
         async with self._ctrl_lock:
             await self._sftp.rename(old_path, new_path)
 
-    async def remove(self, path: str, is_dir: bool) -> None:
-        """Remove a remote file or directory (recursively for directories)."""
+    async def exists(self, path: str) -> bool:
+        """Return True if *path* exists on the remote (including broken symlinks)."""
         async with self._ctrl_lock:
-            if is_dir:
+            try:
+                await self._sftp.lstat(path)
+                return True
+            except (asyncssh.SFTPNoSuchFile, FileNotFoundError):
+                return False
+            except Exception:
+                try:
+                    return await self._sftp.exists(path)
+                except Exception:
+                    return False
+
+    async def copy_remote(self, src_path: str, dst_path: str, is_dir: bool) -> None:
+        """Copy *src_path* to *dst_path* server-side via SSH exec, with SFTP fallback for files."""
+        async with self._xfer_sem:
+            if self._ssh_conn is not None:
+                cmd = f"cp -a -- {shlex.quote(src_path)} {shlex.quote(dst_path)}"
+                try:
+                    result = await self._ssh_conn.run(cmd, check=False)
+                except Exception as exc:
+                    if not is_dir:
+                        logger.warning("Remote cp exec failed (%s); falling back to SFTP copy", exc)
+                        await self._copy_file_sftp(src_path, dst_path)
+                        return
+                    raise RuntimeError(f"Remote copy failed: {exc}") from exc
+
+                if result.exit_status == 0:
+                    return
+
+                err = (result.stderr or result.stdout or "").strip()
+                if not is_dir and result.exit_status in (126, 127):
+                    logger.warning("Remote cp unavailable (%s); falling back to SFTP copy", err)
+                    await self._copy_file_sftp(src_path, dst_path)
+                    return
+
+                raise RuntimeError(err or f"Remote copy failed (exit {result.exit_status})")
+
+            if not is_dir:
+                await self._copy_file_sftp(src_path, dst_path)
+                return
+
+            raise RuntimeError("Server-side folder copy requires an active SSH exec channel")
+
+    async def _copy_file_sftp(self, src_path: str, dst_path: str) -> None:
+        """Stream-copy a single file over SFTP when SSH exec is unavailable."""
+        chunk_size = 64 * 1024
+        src_mode: int | None = None
+        try:
+            attrs = await self._sftp.stat(src_path)
+            if attrs.permissions is not None:
+                src_mode = attrs.permissions & 0o7777
+        except Exception:
+            pass
+
+        async with self._sftp.open(src_path, "rb") as rf:
+            async with self._sftp.open(dst_path, "wb") as wf:
+                while True:
+                    chunk = await rf.read(chunk_size)
+                    if not chunk:
+                        break
+                    await wf.write(chunk)
+
+        if src_mode is not None:
+            try:
+                await self._sftp.chmod(dst_path, src_mode)
+            except Exception:
+                pass
+
+    async def chmod(self, path: str, mode: int, recursive: bool = False) -> None:
+        """Change permissions of *path* to *mode* (0..0o7777), optionally recursively."""
+        if not isinstance(mode, int) or isinstance(mode, bool) or not (0 <= mode <= 0o7777):
+            raise ValueError(f"Invalid permission mode: {mode!r}")
+
+        if not recursive:
+            async with self._ctrl_lock:
+                await self._sftp.chmod(path, mode)
+            return
+
+        oct_mode = oct(mode)[2:].zfill(3)
+        if self._ssh_conn is not None:
+            cmd = f"chmod -R {oct_mode} -- {shlex.quote(path)}"
+            try:
+                result = await self._ssh_conn.run(cmd, check=False)
+            except Exception as exc:
+                logger.warning("Remote chmod -R exec failed (%s); falling back to SFTP walk", exc)
+                async with self._ctrl_lock:
+                    await self._chmod_recursive_fallback(path, mode)
+                return
+
+            if result.exit_status == 0:
+                return
+
+            err = (result.stderr or result.stdout or "").strip()
+            if result.exit_status in (126, 127):
+                logger.warning("Remote chmod -R unavailable (%s); falling back to SFTP walk", err)
+                async with self._ctrl_lock:
+                    await self._chmod_recursive_fallback(path, mode)
+                return
+
+            raise RuntimeError(err or f"chmod failed (exit {result.exit_status})")
+
+        async with self._ctrl_lock:
+            await self._chmod_recursive_fallback(path, mode)
+
+    async def _chmod_recursive_fallback(self, path: str, mode: int) -> None:
+        """Recursively apply chmod over SFTP without following symlinks."""
+        attrs = await self._sftp.lstat(path)
+        perms = attrs.permissions or 0
+        if stat.S_ISLNK(perms):
+            return
+        await self._sftp.chmod(path, mode)
+        if stat.S_ISDIR(perms):
+            entries = await self._sftp.readdir(path)
+            for item in entries:
+                if item.filename in (".", ".."):
+                    continue
+                child = path.rstrip("/") + "/" + item.filename
+                c_perms = item.attrs.permissions or 0
+                if stat.S_ISLNK(c_perms):
+                    continue
+                if stat.S_ISDIR(c_perms):
+                    await self._chmod_recursive_fallback(child, mode)
+                else:
+                    await self._sftp.chmod(child, mode)
+
+    async def remove(self, path: str, is_dir: bool, is_symlink: bool = False) -> None:
+        """Remove a remote file, symlink, or directory (recursively for directories).
+
+        Symlinks are always unlinked directly via sftp.remove() and never
+        recursively traversed, even if they point to a directory.
+        """
+        async with self._ctrl_lock:
+            if is_symlink:
+                await self._sftp.remove(path)
+            elif is_dir:
                 if hasattr(self._sftp, "rmtree"):
                     await self._sftp.rmtree(path)
                 else:
@@ -167,7 +328,7 @@ class SftpService:
                 continue
             child = path.rstrip("/") + "/" + item.filename
             perms = item.attrs.permissions or 0
-            if stat.S_ISDIR(perms):
+            if stat.S_ISDIR(perms) and not stat.S_ISLNK(perms):
                 await self._rmtree_fallback(child)
             else:
                 await self._sftp.remove(child)

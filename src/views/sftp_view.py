@@ -10,7 +10,9 @@ import json
 import logging
 import os
 import shutil
+import stat
 import time
+import weakref
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable, Optional, Sequence
@@ -53,12 +55,17 @@ class SftpFile(GObject.Object):
     permissions = GObject.Property(type=int,  default=0)
     uid         = GObject.Property(type=int,  default=0)
     gid         = GObject.Property(type=int,  default=0)
+    is_symlink        = GObject.Property(type=bool, default=False)
+    symlink_target    = GObject.Property(type=str,  default="")
+    is_broken_symlink = GObject.Property(type=bool, default=False)
 
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
 
     @property
     def icon_name(self) -> str:
+        if self.is_broken_symlink:
+            return "dialog-warning-symbolic"
         if self.is_dir:
             return "folder-symbolic"
         # Guess icon based on name
@@ -70,6 +77,12 @@ class SftpFile(GObject.Object):
                 names = icon.get_names()
                 if names: return names[0]
         return "text-x-generic-symbolic"
+
+    @property
+    def perm_str(self) -> str:
+        if not self.permissions:
+            return "—"
+        return stat.filemode(self.permissions)[1:]
 
     @property
     def size_str(self) -> str:
@@ -129,6 +142,247 @@ class SftpTask:
 
 
 # ---------------------------------------------------------------------------
+# Properties & Permissions dialog
+# ---------------------------------------------------------------------------
+
+class SftpPropertiesDialog(Adw.Window):
+    """Modal Adwaita dialog displaying remote file metadata and chmod editor."""
+
+    def __init__(
+        self,
+        parent: Gtk.Window | None,
+        item: SftpFile,
+        full_path: str,
+        on_copy_path: Callable[[str], None],
+        on_apply: Callable[[int, bool, Callable[[str | None], None]], None],
+    ) -> None:
+        super().__init__()
+        self._item = item
+        self._full_path = full_path
+        self._on_apply = on_apply
+        self._syncing = False
+
+        initial_mode = (item.permissions or 0) & 0o7777
+        self._special_bits = (initial_mode >> 9) & 0o7
+
+        self.set_title(_("Properties"))
+        self.set_default_size(460, 560)
+        self.set_resizable(True)
+        self.set_modal(True)
+        if parent is not None:
+            real_parent = parent if isinstance(parent, Gtk.Window) else parent.get_root()
+            if isinstance(real_parent, Gtk.Window):
+                self.set_transient_for(real_parent)
+
+        # Escape closes dialog
+        key_ctrl = Gtk.EventControllerKey()
+        key_ctrl.connect("key-pressed", self._on_key_pressed)
+        self.add_controller(key_ctrl)
+
+        toolbar_view = Adw.ToolbarView()
+        header = Adw.HeaderBar()
+        header.set_show_start_title_buttons(False)
+        header.set_show_end_title_buttons(False)
+
+        cancel_btn = Gtk.Button(label=_("Cancel"))
+        cancel_btn.connect("clicked", lambda _: self.destroy())
+        header.pack_start(cancel_btn)
+
+        self._apply_btn = Gtk.Button(label=_("Apply"))
+        self._apply_btn.add_css_class("suggested-action")
+        self._apply_btn.connect("clicked", self._on_apply_clicked)
+        header.pack_end(self._apply_btn)
+
+        toolbar_view.add_top_bar(header)
+
+        scrolled = Gtk.ScrolledWindow()
+        scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+
+        clamp = Adw.Clamp(maximum_size=480)
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        content.set_margin_top(16)
+        content.set_margin_bottom(16)
+        content.set_margin_start(16)
+        content.set_margin_end(16)
+
+        # ── General metadata group ──
+        info_group = Adw.PreferencesGroup(title=_("General"))
+
+        name_row = Adw.ActionRow(title=_("Name"), subtitle=item.name)
+        name_row.set_subtitle_selectable(True)
+        info_group.add(name_row)
+
+        path_row = Adw.ActionRow(title=_("Full Path"), subtitle=full_path)
+        path_row.set_subtitle_selectable(True)
+        copy_btn = Gtk.Button(icon_name="edit-copy-symbolic", valign=Gtk.Align.CENTER)
+        copy_btn.add_css_class("flat")
+        copy_btn.set_tooltip_text(_("Copy Path"))
+        copy_btn.connect("clicked", lambda _: on_copy_path(full_path))
+        path_row.add_suffix(copy_btn)
+        info_group.add(path_row)
+
+        if item.is_symlink:
+            target_text = item.symlink_target or "?"
+            if item.is_broken_symlink:
+                type_str = _("Broken Symlink → {target}").format(target=target_text)
+            else:
+                type_str = _("Symlink → {target}").format(target=target_text)
+        elif item.is_dir:
+            type_str = _("Folder")
+        else:
+            type_str = _("File")
+        type_row = Adw.ActionRow(title=_("Type"), subtitle=type_str)
+        info_group.add(type_row)
+
+        if item.is_dir:
+            size_text = "—"
+        else:
+            size_text = f"{item.size_str} ({item.size:,} B)"
+        size_row = Adw.ActionRow(title=_("Size"), subtitle=size_text)
+        info_group.add(size_row)
+
+        mtime_row = Adw.ActionRow(title=_("Modified"), subtitle=item.mtime_str)
+        info_group.add(mtime_row)
+
+        owner_row = Adw.ActionRow(title=_("Owner"), subtitle=f"{item.uid}:{item.gid}")
+        info_group.add(owner_row)
+
+        content.append(info_group)
+
+        # ── Permissions group ──
+        perm_group = Adw.PreferencesGroup(title=_("Permissions"))
+
+        self._perm_checks: dict[tuple[int, int], Gtk.CheckButton] = {}
+        roles = (
+            (_("Owner"),  6),
+            (_("Group"),  3),
+            (_("Others"), 0),
+        )
+        bits = (
+            (_("Read"),    4),
+            (_("Write"),   2),
+            (_("Execute"), 1),
+        )
+        for role_label, shift in roles:
+            row = Adw.ActionRow(title=role_label)
+            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            box.set_valign(Gtk.Align.CENTER)
+            for bit_label, bit_val in bits:
+                cb = Gtk.CheckButton(label=bit_label)
+                cb.set_active(bool((initial_mode >> shift) & bit_val))
+                cb.connect("toggled", self._on_check_toggled)
+                box.append(cb)
+                self._perm_checks[(shift, bit_val)] = cb
+            row.add_suffix(box)
+            perm_group.add(row)
+
+        octal_row = Adw.ActionRow(title=_("Octal"))
+        self._octal_entry = Gtk.Entry(
+            text=f"{initial_mode:04o}",
+            max_length=4,
+            width_chars=6,
+            valign=Gtk.Align.CENTER,
+        )
+        self._octal_entry.add_css_class("monospace")
+        self._octal_entry.connect("changed", self._on_octal_changed)
+        self._octal_entry.connect("activate", lambda _: self._on_apply_clicked(None))
+        octal_row.add_suffix(self._octal_entry)
+        perm_group.add(octal_row)
+
+        self._recursive_row: Optional[Adw.SwitchRow] = None
+        if item.is_dir and not item.is_symlink:
+            self._recursive_row = Adw.SwitchRow(
+                title=_("Apply recursively"),
+                subtitle=_("Apply permissions to all files and subfolders"),
+            )
+            perm_group.add(self._recursive_row)
+
+        content.append(perm_group)
+
+        self._error_lbl = Gtk.Label(xalign=0, wrap=True)
+        self._error_lbl.add_css_class("error")
+        self._error_lbl.set_visible(False)
+        content.append(self._error_lbl)
+
+        clamp.set_child(content)
+        scrolled.set_child(clamp)
+        toolbar_view.set_content(scrolled)
+        self.set_content(toolbar_view)
+
+    def _on_key_pressed(self, _ctrl, keyval: int, _keycode: int, _state: Gdk.ModifierType) -> bool:
+        if keyval == Gdk.KEY_Escape:
+            self.destroy()
+            return True
+        return False
+
+    def _compute_mode_from_checks(self) -> int:
+        mode = self._special_bits << 9
+        for (shift, bit_val), cb in self._perm_checks.items():
+            if cb.get_active():
+                mode |= (bit_val << shift)
+        return mode
+
+    def _on_check_toggled(self, _cb: Gtk.CheckButton) -> None:
+        if self._syncing:
+            return
+        self._syncing = True
+        try:
+            mode = self._compute_mode_from_checks()
+            self._octal_entry.set_text(f"{mode:04o}")
+            self._octal_entry.remove_css_class("error")
+            self._apply_btn.set_sensitive(True)
+        finally:
+            self._syncing = False
+
+    def _parse_octal_entry(self) -> int | None:
+        text = self._octal_entry.get_text().strip()
+        if not text or len(text) not in (3, 4) or any(ch not in "01234567" for ch in text):
+            return None
+        val = int(text, 8)
+        if not (0 <= val <= 0o7777):
+            return None
+        return val
+
+    def _on_octal_changed(self, _entry: Gtk.Entry) -> None:
+        if self._syncing:
+            return
+        val = self._parse_octal_entry()
+        if val is None:
+            self._octal_entry.add_css_class("error")
+            self._apply_btn.set_sensitive(False)
+            return
+
+        self._octal_entry.remove_css_class("error")
+        self._apply_btn.set_sensitive(True)
+        self._syncing = True
+        try:
+            self._special_bits = (val >> 9) & 0o7
+            for (shift, bit_val), cb in self._perm_checks.items():
+                cb.set_active(bool((val >> shift) & bit_val))
+        finally:
+            self._syncing = False
+
+    def _on_apply_clicked(self, _btn: Gtk.Button | None) -> None:
+        mode = self._parse_octal_entry()
+        if mode is None:
+            self._octal_entry.add_css_class("error")
+            return
+        recursive = bool(self._recursive_row and self._recursive_row.get_active())
+        self._error_lbl.set_visible(False)
+        self._apply_btn.set_sensitive(False)
+
+        def _on_done(err: str | None) -> None:
+            if err is None:
+                self.destroy()
+            else:
+                self._error_lbl.set_label(err)
+                self._error_lbl.set_visible(True)
+                self._apply_btn.set_sensitive(True)
+
+        self._on_apply(mode, recursive, _on_done)
+
+
+# ---------------------------------------------------------------------------
 # Main widget
 # ---------------------------------------------------------------------------
 
@@ -161,6 +415,10 @@ class SftpTab(Gtk.Box):
         self._auto_sync    = True # Default to True for better UX
         self._search_query = ""
         self._context_terminal_dir: Optional[str] = None
+        self._context_paste_dir: Optional[str] = None
+        self._clip_mode: Optional[str] = None  # "cut" | "copy"
+        self._clip_items: list[tuple[str, str, bool]] = []  # (full_remote_path, name, is_dir)
+        self._name_cells: weakref.WeakSet[Gtk.Box] = weakref.WeakSet()
 
         self._tasks: dict[str, SftpTask] = {}
         self._task_counter: int = 0
@@ -276,11 +534,46 @@ class SftpTab(Gtk.Box):
         upload_menu_btn.set_menu_model(upload_m)
         tb.append(upload_menu_btn)
 
+        # ── Breadcrumbs / Editable Path Bar Stack ──
+        self._path_stack = Gtk.Stack(hexpand=True)
+        self._path_stack.set_transition_type(Gtk.StackTransitionType.NONE)
+
+        bc_container = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        bc_container.set_hexpand(True)
+
+        self._bc_scrolled = Gtk.ScrolledWindow(hexpand=True)
+        self._bc_scrolled.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
+        self._bc_scrolled.set_propagate_natural_height(True)
+
+        self._breadcrumb_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        self._breadcrumb_box.set_valign(Gtk.Align.CENTER)
+        self._bc_scrolled.set_child(self._breadcrumb_box)
+        bc_container.append(self._bc_scrolled)
+
+        edit_path_btn = Gtk.Button(icon_name="document-edit-symbolic")
+        edit_path_btn.add_css_class("flat")
+        edit_path_btn.set_tooltip_text(_("Edit path (Ctrl+L)"))
+        edit_path_btn.connect("clicked", lambda _: self._focus_path_entry())
+        bc_container.append(edit_path_btn)
+
+        self._path_stack.add_named(bc_container, "breadcrumbs")
+
         self._path_entry = Gtk.Entry(hexpand=True)
         self._path_entry.set_placeholder_text(_("Remote path"))
         self._path_entry.set_tooltip_text(_("Remote path (Ctrl+L)"))
-        self._path_entry.connect("activate", lambda e: self._load_path(e.get_text()))
-        tb.append(self._path_entry)
+        self._path_entry.connect("activate", self._on_path_entry_activate)
+
+        path_key_ctrl = Gtk.EventControllerKey()
+        path_key_ctrl.connect("key-pressed", self._on_path_entry_key)
+        self._path_entry.add_controller(path_key_ctrl)
+
+        path_focus_ctrl = Gtk.EventControllerFocus()
+        path_focus_ctrl.connect("leave", self._on_path_entry_focus_leave)
+        self._path_entry.add_controller(path_focus_ctrl)
+
+        self._path_stack.add_named(self._path_entry, "entry")
+        self._path_stack.set_visible_child_name("breadcrumbs")
+        tb.append(self._path_stack)
 
         # Search toggle button
         self._search_btn = Gtk.ToggleButton(icon_name="system-search-symbolic")
@@ -354,6 +647,11 @@ class SftpTab(Gtk.Box):
             fixed_width=160,
             sorter=Gtk.CustomSorter.new(self._sort_by_mtime),
         ))
+        self._cv.append_column(self._make_column(
+            _("Permissions"), self._setup_perm_cell, self._bind_perm_cell,
+            fixed_width=105,
+            sorter=Gtk.CustomSorter.new(self._sort_by_permissions),
+        ))
 
         self.append(Gtk.ScrolledWindow(vexpand=True, child=self._cv))
 
@@ -369,6 +667,13 @@ class SftpTab(Gtk.Box):
         gc = Gtk.GestureClick(button=Gdk.BUTTON_SECONDARY)
         gc.connect("pressed", self._on_right_click)
         self._cv.add_controller(gc)
+
+        # Mouse side buttons for Back (button 8) and Forward (button 9)
+        for btn_num, direction in ((8, -1), (9, 1)):
+            nav_gc = Gtk.GestureClick(button=btn_num)
+            nav_gc.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+            nav_gc.connect("pressed", self._on_mouse_nav_pressed, direction)
+            self.add_controller(nav_gc)
 
         # Drag-and-drop upload / Remote-to-Remote
         # In GTK4, to support multiple formats (GType and custom MIME), we must
@@ -411,6 +716,9 @@ class SftpTab(Gtk.Box):
         m.append(_("Open"),         "sftp.open")
         m.append(_("Open With…"),   "sftp.open-with")
         edit_sec = Gio.Menu()
+        edit_sec.append(_("Cut"),       "sftp.cut")
+        edit_sec.append(_("Copy"),      "sftp.copy")
+        edit_sec.append(_("Paste"),     "sftp.paste")
         edit_sec.append(_("Copy Path"), "sftp.copy-path")
         edit_sec.append(_("Rename"),    "sftp.rename")
         edit_sec.append(_("Remove"),    "sftp.remove")
@@ -424,6 +732,9 @@ class SftpTab(Gtk.Box):
         term_sec = Gio.Menu()
         term_sec.append(_("Open Terminal Here"), "sftp.open-terminal")
         m.append_section(None, term_sec)
+        prop_sec = Gio.Menu()
+        prop_sec.append(_("Properties"), "sftp.properties")
+        m.append_section(None, prop_sec)
         return m
 
     def _build_bg_context_menu(self) -> Gio.Menu:
@@ -432,6 +743,9 @@ class SftpTab(Gtk.Box):
         create_sec.append(_("New File"),   "sftp.new-file")
         create_sec.append(_("New Folder"), "sftp.new-folder")
         m.append_section(None, create_sec)
+        clip_sec = Gio.Menu()
+        clip_sec.append(_("Paste"), "sftp.paste")
+        m.append_section(None, clip_sec)
         xfer_sec = Gio.Menu()
         xfer_sec.append(_("Upload Files…"),  "sftp.upload-files")
         xfer_sec.append(_("Upload Folder…"), "sftp.upload-folder")
@@ -447,6 +761,9 @@ class SftpTab(Gtk.Box):
         simple = [
             ("open",              lambda *_: self._open_selected(use_chooser=False)),
             ("open-with",         lambda *_: self._open_selected(use_chooser=True)),
+            ("cut",               lambda *_: self._cut_selected()),
+            ("copy",              lambda *_: self._copy_selected()),
+            ("paste",             lambda *_: self._paste_from_action()),
             ("copy-path",         lambda *_: self._copy_selected_path()),
             ("copy-current-path", lambda *_: self._copy_current_path()),
             ("rename",            lambda *_: self._rename_selected()),
@@ -459,10 +776,12 @@ class SftpTab(Gtk.Box):
             ("new-folder",        lambda *_: self._new_entry(is_folder=True)),
             ("refresh",           lambda *_: self._refresh_current()),
             ("open-terminal",     lambda *_: self._open_terminal_from_action()),
+            ("properties",        lambda *_: self._show_properties_selected()),
         ]
         conn_required = {
             "upload-files", "upload-folder", "new-file", "new-folder",
             "refresh", "copy-current-path", "open-terminal",
+            "cut", "copy", "paste", "properties",
         }
         for name, cb in simple:
             act = Gio.SimpleAction.new(name, None)
@@ -507,6 +826,11 @@ class SftpTab(Gtk.Box):
             ("<Alt>Right",        _wrap(lambda: self._navigate(1))),
             ("<Control><Shift>n", _wrap(lambda: self._new_entry(is_folder=True))),
             ("<Control>n",        _wrap(lambda: self._new_entry(is_folder=False))),
+            ("<Control>x",        _wrap(self._cut_selected, ignore_in_text_input=True)),
+            ("<Control>c",        _wrap(self._copy_selected, ignore_in_text_input=True)),
+            ("<Control>v",        _wrap(self._paste_into_current, ignore_in_text_input=True)),
+            ("<Alt>Return",       _wrap(self._show_properties_selected, ignore_in_text_input=True)),
+            ("<Alt>KP_Enter",     _wrap(self._show_properties_selected, ignore_in_text_input=True)),
         ]
 
         for accel, cb in shortcuts:
@@ -529,8 +853,72 @@ class SftpTab(Gtk.Box):
         return False
 
     def _focus_path_entry(self) -> None:
+        self._path_entry.set_text(self._current_path)
+        self._path_stack.set_visible_child_name("entry")
         self._path_entry.grab_focus()
         self._path_entry.select_region(0, -1)
+
+    def _show_breadcrumbs(self) -> None:
+        if self._path_stack.get_visible_child_name() != "breadcrumbs":
+            self._path_stack.set_visible_child_name("breadcrumbs")
+
+    def _on_path_entry_activate(self, entry: Gtk.Entry) -> None:
+        text = entry.get_text().strip()
+        self._show_breadcrumbs()
+        if text:
+            self._load_path(text)
+
+    def _on_path_entry_key(
+        self, _ctrl: Gtk.EventControllerKey, keyval: int, _keycode: int, _state: Gdk.ModifierType
+    ) -> bool:
+        if keyval == Gdk.KEY_Escape:
+            self._show_breadcrumbs()
+            self._cv.grab_focus()
+            return True
+        return False
+
+    def _on_path_entry_focus_leave(self, _ctrl: Gtk.EventControllerFocus) -> None:
+        self._show_breadcrumbs()
+
+    def _rebuild_breadcrumbs(self, resolved_path: str) -> None:
+        child = self._breadcrumb_box.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            self._breadcrumb_box.remove(child)
+            child = nxt
+
+        segments: list[tuple[str, str]] = []
+        if resolved_path.startswith("/"):
+            segments.append(("/", "/"))
+            parts = [p for p in resolved_path.strip("/").split("/") if p]
+            acc = ""
+            for part in parts:
+                acc += "/" + part
+                segments.append((part, acc))
+        else:
+            segments.append((resolved_path or ".", resolved_path or "."))
+
+        last_idx = len(segments) - 1
+        for idx, (label_text, target_path) in enumerate(segments):
+            if idx > 0:
+                sep = Gtk.Label(label="›")
+                sep.add_css_class("dim-label")
+                self._breadcrumb_box.append(sep)
+            btn = Gtk.Button(label=label_text)
+            btn.add_css_class("flat")
+            btn.set_can_shrink(False)
+            if idx == last_idx:
+                btn.add_css_class("heading")
+            btn.connect("clicked", lambda _b, p=target_path: self._load_path(p))
+            self._breadcrumb_box.append(btn)
+
+        GLib.idle_add(self._scroll_breadcrumbs_to_end)
+
+    def _scroll_breadcrumbs_to_end(self) -> bool:
+        adj = self._bc_scrolled.get_hadjustment()
+        if adj is not None:
+            adj.set_value(max(0.0, adj.get_upper() - adj.get_page_size()))
+        return False
 
     def _open_search(self) -> None:
         self._search_bar.set_search_mode(True)
@@ -610,6 +998,8 @@ class SftpTab(Gtk.Box):
         child = li.get_child()
         if child is not None:
             child._sftp_item = None
+            child.set_opacity(1.0)
+            child.set_tooltip_text(None)
 
     # ── Cell setup / bind ───────────────────────────────────────────
 
@@ -619,7 +1009,12 @@ class SftpTab(Gtk.Box):
         label = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END)
         label.set_hexpand(True)
         box.append(label)
+        link_badge = Gtk.Image.new_from_icon_name("emblem-symbolic-link-symbolic")
+        link_badge.add_css_class("dim-label")
+        link_badge.set_visible(False)
+        box.append(link_badge)
         li.set_child(box)
+        self._name_cells.add(box)
 
         # ── Setup Drag Source (Once per widget) ──
         ds = Gtk.DragSource.new()
@@ -637,18 +1032,37 @@ class SftpTab(Gtk.Box):
     def _bind_name_cell(self, _f, li: Gtk.ListItem) -> None:
         item: SftpFile = li.get_item()
         box = li.get_child()
-        if not (item and box): return
+        if not (item and box):
+            return
 
         box._sftp_item = item
 
         # Explicit child lookup for robustness
         img = box.get_first_child()
         lbl = img.get_next_sibling() if img else None
-        
+        link_badge = lbl.get_next_sibling() if lbl else None
+
         if img:
             img.set_from_icon_name(item.icon_name)
         if lbl:
             lbl.set_text(item.name)
+            if item.is_broken_symlink:
+                lbl.add_css_class("error")
+            else:
+                lbl.remove_css_class("error")
+        if link_badge:
+            link_badge.set_visible(item.is_symlink)
+
+        if item.is_symlink:
+            target = item.symlink_target or "?"
+            if item.is_broken_symlink:
+                box.set_tooltip_text(_("→ {target} (broken)").format(target=target))
+            else:
+                box.set_tooltip_text(f"→ {target}")
+        else:
+            box.set_tooltip_text(None)
+
+        box.set_opacity(0.45 if self._is_item_cut(item) else 1.0)
 
     # Removed redundant DragSource setup from bind phase
 
@@ -785,6 +1199,20 @@ class SftpTab(Gtk.Box):
             child._sftp_item = item
             child.set_text(item.mtime_str)
 
+    @staticmethod
+    def _setup_perm_cell(_f, li: Gtk.ListItem) -> None:
+        lbl = Gtk.Label(xalign=0, hexpand=True)
+        lbl.add_css_class("monospace")
+        li.set_child(lbl)
+
+    @staticmethod
+    def _bind_perm_cell(_f, li: Gtk.ListItem) -> None:
+        item = li.get_item()
+        child = li.get_child()
+        if item and child:
+            child._sftp_item = item
+            child.set_text(item.perm_str)
+
     # ── Sort ────────────────────────────────────────────────────────
 
     @staticmethod
@@ -820,6 +1248,17 @@ class SftpTab(Gtk.Box):
             return Gtk.Ordering.SMALLER if a.is_dir else Gtk.Ordering.LARGER
         if a.mtime != b.mtime:
             return Gtk.Ordering.SMALLER if a.mtime < b.mtime else Gtk.Ordering.LARGER
+        return SftpTab._compare_names(a, b)
+
+    @staticmethod
+    def _sort_by_permissions(a: SftpFile, b: SftpFile, _) -> Gtk.Ordering:
+        # Folders first, then by permission bits with name tie-breaker
+        if a.is_dir != b.is_dir:
+            return Gtk.Ordering.SMALLER if a.is_dir else Gtk.Ordering.LARGER
+        pa = a.permissions & 0o7777
+        pb = b.permissions & 0o7777
+        if pa != pb:
+            return Gtk.Ordering.SMALLER if pa < pb else Gtk.Ordering.LARGER
         return SftpTab._compare_names(a, b)
 
     # ── Async helper ────────────────────────────────────────────────
@@ -1237,6 +1676,7 @@ class SftpTab(Gtk.Box):
         self._all_items = [SftpFile(**e) for e in entries]
         self._current_path = resolved
         self._path_entry.set_text(resolved)
+        self._rebuild_breadcrumbs(resolved)
         self._push_history(resolved)
         self._refresh_store()
         self._set_loading(False)
@@ -1257,10 +1697,18 @@ class SftpTab(Gtk.Box):
         self._back_btn.set_sensitive(self._history_idx > 0)
         self._fwd_btn.set_sensitive(self._history_idx < len(self._history) - 1)
 
+    def _on_mouse_nav_pressed(
+        self, gesture: Gtk.GestureClick, _n_press: int, _x: float, _y: float, direction: int
+    ) -> None:
+        gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+        self._navigate(direction)
+
     def _navigate(self, direction: int) -> None:
         idx = self._history_idx + direction
         if 0 <= idx < len(self._history):
             self._history_idx = idx
+            self._back_btn.set_sensitive(self._history_idx > 0)
+            self._fwd_btn.set_sensitive(self._history_idx < len(self._history) - 1)
             self._load_path(self._history[idx])
 
     # ── Selection helpers ───────────────────────────────────────────
@@ -1308,6 +1756,11 @@ class SftpTab(Gtk.Box):
         item: SftpFile | None = self._sort_model.get_item(pos)
         if item is None:
             return
+        if item.is_broken_symlink:
+            self._set_status(_("Broken symlink: {name} → {target}").format(
+                name=item.name, target=item.symlink_target or "?"
+            ))
+            return
         if item.is_dir:
             self._load_path(os.path.join(self._current_path, item.name))
         else:
@@ -1347,8 +1800,9 @@ class SftpTab(Gtk.Box):
             selected = self._get_selected_items()
             has = len(selected) > 0
             single = len(selected) == 1
-            single_file = single and not selected[0].is_dir
+            single_file = single and not selected[0].is_dir and not selected[0].is_broken_symlink
             single_dir = single and selected[0].is_dir
+            has_clip = bool(self._clip_items) and self._connected
 
             can_sync = False
             if single_file:
@@ -1363,10 +1817,18 @@ class SftpTab(Gtk.Box):
                 if single_dir
                 else None
             )
+            self._context_paste_dir = (
+                os.path.join(self._current_path, selected[0].name)
+                if single_dir
+                else None
+            )
 
             enabled_map = {
                 "open":          single,
                 "open-with":     single_file,
+                "cut":           has and self._connected,
+                "copy":          has and self._connected,
+                "paste":         has_clip,
                 "rename":        single,
                 "sync-back":     can_sync,
                 "copy-path":     has,
@@ -1375,6 +1837,7 @@ class SftpTab(Gtk.Box):
                 "upload-files":  self._connected,
                 "upload-folder": self._connected,
                 "open-terminal": self._connected,
+                "properties":    single and self._connected,
             }
             for name, enabled in enabled_map.items():
                 act = self._ag.lookup_action(name)
@@ -1385,6 +1848,7 @@ class SftpTab(Gtk.Box):
             self._pop.popup()
         else:
             self._context_terminal_dir = None
+            self._context_paste_dir = None
             for name in (
                 "new-file", "new-folder", "upload-files", "upload-folder",
                 "refresh", "copy-current-path", "open-terminal",
@@ -1392,6 +1856,9 @@ class SftpTab(Gtk.Box):
                 act = self._ag.lookup_action(name)
                 if act:
                     act.set_enabled(self._connected)
+            paste_act = self._ag.lookup_action("paste")
+            if paste_act:
+                paste_act.set_enabled(bool(self._clip_items) and self._connected)
 
             self._bg_pop.set_pointing_to(r)
             self._bg_pop.popup()
@@ -1494,6 +1961,11 @@ class SftpTab(Gtk.Box):
         if len(selected) != 1:
             return
         item = selected[0]
+        if item.is_broken_symlink:
+            self._set_status(_("Broken symlink: {name} → {target}").format(
+                name=item.name, target=item.symlink_target or "?"
+            ))
+            return
         if item.is_dir:
             if not use_chooser:
                 self._load_path(os.path.join(self._current_path, item.name))
@@ -1819,6 +2291,204 @@ class SftpTab(Gtk.Box):
     def _copy_current_path(self) -> None:
         self._copy_text_to_clipboard(self._current_path)
 
+    # ── Same-Server Cut / Copy / Paste ───────────────────────────────
+
+    def _is_item_cut(self, item: SftpFile) -> bool:
+        if self._clip_mode != "cut" or not self._clip_items:
+            return False
+        full_path = os.path.join(self._current_path, item.name)
+        return any(src == full_path for src, _n, _d in self._clip_items)
+
+    def _refresh_cut_visuals(self) -> None:
+        for box in list(self._name_cells):
+            item = getattr(box, "_sftp_item", None)
+            if item is not None:
+                box.set_opacity(0.45 if self._is_item_cut(item) else 1.0)
+            else:
+                box.set_opacity(1.0)
+
+    def _cut_selected(self) -> None:
+        if not self._connected:
+            return
+        items = self._get_selected_items()
+        if not items:
+            return
+        self._clip_mode = "cut"
+        self._clip_items = [
+            (os.path.join(self._current_path, it.name), it.name, it.is_dir)
+            for it in items
+        ]
+        self._refresh_cut_visuals()
+        if len(items) == 1:
+            self._set_status(_("Cut: {name}").format(name=items[0].name))
+        else:
+            self._set_status(_("Cut {n} items").format(n=len(items)))
+
+    def _copy_selected(self) -> None:
+        if not self._connected:
+            return
+        items = self._get_selected_items()
+        if not items:
+            return
+        self._clip_mode = "copy"
+        self._clip_items = [
+            (os.path.join(self._current_path, it.name), it.name, it.is_dir)
+            for it in items
+        ]
+        self._refresh_cut_visuals()
+        if len(items) == 1:
+            self._set_status(_("Copied: {name}").format(name=items[0].name))
+        else:
+            self._set_status(_("Copied {n} items").format(n=len(items)))
+
+    def _paste_into_current(self) -> None:
+        if not self._connected or not self._clip_items:
+            return
+        self._run_async(self._do_paste(self._current_path))
+
+    def _paste_from_action(self) -> None:
+        if not self._connected or not self._clip_items:
+            self._context_paste_dir = None
+            return
+        dest_dir = self._context_paste_dir or self._current_path
+        self._context_paste_dir = None
+        self._run_async(self._do_paste(dest_dir))
+
+    @staticmethod
+    def _split_name_for_copy(name: str, is_dir: bool) -> tuple[str, str]:
+        if is_dir:
+            return name, ""
+        stem, ext = os.path.splitext(name)
+        if not stem or stem == name:
+            return name, ""
+        return stem, ext
+
+    async def _find_non_colliding_path(self, dest_dir: str, name: str, is_dir: bool) -> str:
+        candidate = os.path.join(dest_dir, name)
+        if not await self._backend.exists(candidate):
+            return candidate
+        stem, ext = self._split_name_for_copy(name, is_dir)
+        copy_num = 1
+        while True:
+            suffix = " (copy)" if copy_num == 1 else f" (copy {copy_num})"
+            candidate = os.path.join(dest_dir, f"{stem}{suffix}{ext}")
+            if not await self._backend.exists(candidate):
+                return candidate
+            copy_num += 1
+
+    async def _do_paste(self, dest_dir: str) -> None:
+        mode = self._clip_mode
+        items = list(self._clip_items)
+        if mode not in ("cut", "copy") or not items:
+            return
+
+        status_msg = _("Moving…") if mode == "cut" else _("Copying…")
+        GLib.idle_add(lambda m=status_msg: self._set_loading(True, m))
+
+        norm_dest = dest_dir.rstrip("/") or "/"
+        errors: list[str] = []
+        succeeded_paths: set[str] = set()
+        moved_or_copied = 0
+
+        for src_path, name, is_dir in items:
+            norm_src = src_path.rstrip("/") or "/"
+            if is_dir and (norm_dest == norm_src or norm_dest.startswith(norm_src + "/")):
+                errors.append(_("{name}: cannot paste a folder into itself").format(name=name))
+                continue
+
+            try:
+                if mode == "copy":
+                    dst_path = await self._find_non_colliding_path(dest_dir, name, is_dir)
+                    await self._backend.copy_remote(src_path, dst_path, is_dir)
+                    moved_or_copied += 1
+                    succeeded_paths.add(src_path)
+                else:
+                    src_dir = os.path.dirname(norm_src) or "/"
+                    if src_dir == norm_dest:
+                        succeeded_paths.add(src_path)
+                        continue
+                    dst_path = os.path.join(dest_dir, name)
+                    if await self._backend.exists(dst_path):
+                        errors.append(_("{name}: destination already exists").format(name=name))
+                        continue
+                    await self._backend.rename(src_path, dst_path)
+                    moved_or_copied += 1
+                    succeeded_paths.add(src_path)
+            except Exception as exc:
+                msg = str(exc)
+                logger.error("paste (%s) failed for %s: %s", mode, src_path, msg)
+                errors.append(f"{name}: {msg}")
+
+        def _finish_paste() -> None:
+            if mode == "cut":
+                if not errors:
+                    self._clip_mode = None
+                    self._clip_items.clear()
+                elif succeeded_paths:
+                    self._clip_items = [
+                        entry for entry in self._clip_items if entry[0] not in succeeded_paths
+                    ]
+                    if not self._clip_items:
+                        self._clip_mode = None
+                self._refresh_cut_visuals()
+            if errors:
+                self._set_loading(False, "; ".join(errors))
+                if moved_or_copied > 0:
+                    self._load_path(self._current_path)
+            else:
+                self._load_path(self._current_path)
+
+        GLib.idle_add(_finish_paste)
+
+    # ── Properties & Permissions (chmod) ─────────────────────────────
+
+    def _show_properties_selected(self) -> None:
+        if not self._connected:
+            return
+        selected = self._get_selected_items()
+        if len(selected) != 1:
+            return
+        item = selected[0]
+        full_path = os.path.join(self._current_path, item.name)
+
+        def _on_apply(mode: int, recursive: bool, done_cb: Callable[[str | None], None]) -> None:
+            self._run_async(self._do_chmod(full_path, mode, recursive, done_cb))
+
+        dlg = SftpPropertiesDialog(
+            self.get_root(),
+            item,
+            full_path,
+            on_copy_path=self._copy_text_to_clipboard,
+            on_apply=_on_apply,
+        )
+        dlg.present()
+
+    async def _do_chmod(
+        self,
+        path: str,
+        mode: int,
+        recursive: bool,
+        done_cb: Callable[[str | None], None],
+    ) -> None:
+        GLib.idle_add(lambda: self._set_loading(True, _("Updating permissions…")))
+        try:
+            await self._backend.chmod(path, mode, recursive=recursive)
+
+            def _on_ok() -> None:
+                done_cb(None)
+                self._load_path(self._current_path)
+
+            GLib.idle_add(_on_ok)
+        except Exception as exc:
+            msg = str(exc)
+            logger.error("chmod failed for %s: %s", path, msg)
+
+            def _on_err() -> None:
+                self._set_loading(False, msg)
+                done_cb(msg)
+
+            GLib.idle_add(_on_err)
+
     # ── Open Terminal Here ───────────────────────────────────────────
 
     def _find_terminal_tab_view(self) -> Any | None:
@@ -1948,17 +2618,19 @@ class SftpTab(Gtk.Box):
         items = self._get_selected_items()
         if not items:
             return
-        has_dir = any(it.is_dir for it in items)
+        has_real_dir = any(it.is_dir and not it.is_symlink for it in items)
         if len(items) == 1:
             item = items[0]
-            if item.is_dir:
+            if item.is_symlink:
+                body = _('Remove symlink "{name}"?').format(name=item.name)
+            elif item.is_dir:
                 body = _('Remove folder "{name}" and all of its contents?').format(
                     name=item.name
                 )
             else:
                 body = item.name
         else:
-            if has_dir:
+            if has_real_dir:
                 body = _(
                     "Remove {n} items? Selected folders and their contents will also be removed."
                 ).format(n=len(items))
@@ -1977,7 +2649,7 @@ class SftpTab(Gtk.Box):
         for item in items:
             path = os.path.join(self._current_path, item.name)
             try:
-                await self._backend.remove(path, item.is_dir)
+                await self._backend.remove(path, item.is_dir, is_symlink=item.is_symlink)
             except Exception as exc:
                 msg = str(exc)
                 logger.error("remove failed for %s: %s", path, msg)
