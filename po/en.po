@@ -2610,3 +2610,91 @@ msgstr "Slate"
 msgid "Custom"
 msgstr "Custom"
 
+msgid "Configure remote file opening and sync behavior"
+msgstr "Configure remote file opening and sync behavior"
+
+msgid "Automatically upload edited files back to the remote host when saved"
+msgstr "Automatically upload edited files back to the remote host when saved"
+
+msgid "Large File Open Warning (MiB)"
+msgstr "Large File Open Warning (MiB)"
+
+msgid "Prompt before downloading and opening files larger than this size in MiB (0 to disable)"
+msgstr "Prompt before downloading and opening files larger than this size in MiB (0 to disable)"
+
+msgid "Sync Modified Files"
+msgstr "Sync Modified Files"
+
+#, python-brace-format
+msgid "Already downloading {name}…"
+msgstr "Already downloading {name}…"
+
+msgid "Open Large File?"
+msgstr "Open Large File?"
+
+#, python-brace-format
+msgid ""
+"\"{name}\" is {size}, which exceeds the {limit} MiB warning threshold.\n"
+"\n"
+"Download and open it anyway?"
+msgstr ""
+"\"{name}\" is {size}, which exceeds the {limit} MiB warning threshold.\n"
+"\n"
+"Download and open it anyway?"
+
+#, python-brace-format
+msgid "Opening {name}…"
+msgstr "Opening {name}…"
+
+#, python-brace-format
+msgid "Opening {name}… {pct}% ({cur} / {tot})"
+msgstr "Opening {name}… {pct}% ({cur} / {tot})"
+
+#, python-brace-format
+msgid "Opening {name}… ({cur})"
+msgstr "Opening {name}… ({cur})"
+
+#, python-brace-format
+msgid "Cancelled opening {name}"
+msgstr "Cancelled opening {name}"
+
+#, python-brace-format
+msgid "Opened {name} (cached)"
+msgstr "Opened {name} (cached)"
+
+#, python-brace-format
+msgid "Opened {name}"
+msgstr "Opened {name}"
+
+#, python-brace-format
+msgid "Failed to open {name}: {err}"
+msgstr "Failed to open {name}: {err}"
+
+#, python-brace-format
+msgid "{name} modified — use Sync Modified Files to upload"
+msgstr "{name} modified — use Sync Modified Files to upload"
+
+#, python-brace-format
+msgid "Syncing {name}…"
+msgstr "Syncing {name}…"
+
+#, python-brace-format
+msgid "Synced {name}"
+msgstr "Synced {name}"
+
+msgid "No modified files to sync"
+msgstr "No modified files to sync"
+
+#, python-brace-format
+msgid "Syncing {n} modified files…"
+msgstr "Syncing {n} modified files…"
+
+#, python-brace-format
+msgid "Synced {ok}/{tot} files ({err} failed)"
+msgstr "Synced {ok}/{tot} files ({err} failed)"
+
+#, python-brace-format
+msgid "Synced {n} files"
+msgstr "Synced {n} files"
+
+

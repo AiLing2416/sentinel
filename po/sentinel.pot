@@ -2377,3 +2377,110 @@ msgstr ""
 #: src/views/hosts_view.py
 msgid "Custom"
 msgstr ""
+
+#: src/views/preferences_dialog.py:291
+msgid "Configure remote file opening and sync behavior"
+msgstr ""
+
+#: src/views/preferences_dialog.py:296
+msgid "Automatically upload edited files back to the remote host when saved"
+msgstr ""
+
+#: src/views/preferences_dialog.py:304
+msgid "Large File Open Warning (MiB)"
+msgstr ""
+
+#: src/views/preferences_dialog.py:306
+msgid "Prompt before downloading and opening files larger than this size in MiB (0 to disable)"
+msgstr ""
+
+#: src/views/sftp_view.py:618
+msgid "Sync Modified Files"
+msgstr ""
+
+#: src/views/sftp_view.py:1963
+#, python-brace-format
+msgid "Already downloading {name}…"
+msgstr ""
+
+#: src/views/sftp_view.py:1988
+msgid "Open Large File?"
+msgstr ""
+
+#: src/views/sftp_view.py:1989
+#, python-brace-format
+msgid ""
+"\"{name}\" is {size}, which exceeds the {limit} MiB warning threshold.\n"
+"\n"
+"Download and open it anyway?"
+msgstr ""
+
+#: src/views/sftp_view.py:2021
+#, python-brace-format
+msgid "Opening {name}…"
+msgstr ""
+
+#: src/views/sftp_view.py:2036
+#, python-brace-format
+msgid "Opening {name}… {pct}% ({cur} / {tot})"
+msgstr ""
+
+#: src/views/sftp_view.py:2044
+#, python-brace-format
+msgid "Opening {name}… ({cur})"
+msgstr ""
+
+#: src/views/sftp_view.py:2090
+#, python-brace-format
+msgid "Cancelled opening {name}"
+msgstr ""
+
+#: src/views/sftp_view.py:2138
+#, python-brace-format
+msgid "Opened {name} (cached)"
+msgstr ""
+
+#: src/views/sftp_view.py:2140
+#, python-brace-format
+msgid "Opened {name}"
+msgstr ""
+
+#: src/views/sftp_view.py:2152
+#, python-brace-format
+msgid "Failed to open {name}: {err}"
+msgstr ""
+
+#: src/views/sftp_view.py:2264
+#, python-brace-format
+msgid "{name} modified — use Sync Modified Files to upload"
+msgstr ""
+
+#: src/views/sftp_view.py:2273
+#, python-brace-format
+msgid "Syncing {name}…"
+msgstr ""
+
+#: src/views/sftp_view.py:2289
+#, python-brace-format
+msgid "Synced {name}"
+msgstr ""
+
+#: src/views/sftp_view.py:2313
+msgid "No modified files to sync"
+msgstr ""
+
+#: src/views/sftp_view.py:2321
+#, python-brace-format
+msgid "Syncing {n} modified files…"
+msgstr ""
+
+#: src/views/sftp_view.py:2350
+#, python-brace-format
+msgid "Synced {ok}/{tot} files ({err} failed)"
+msgstr ""
+
+#: src/views/sftp_view.py:2355
+#, python-brace-format
+msgid "Synced {n} files"
+msgstr ""
+

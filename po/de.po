@@ -2707,3 +2707,91 @@ msgstr "Schiefergrau"
 msgid "Custom"
 msgstr "Benutzerdefiniert"
 
+msgid "Configure remote file opening and sync behavior"
+msgstr "Verhalten beim Öffnen und Synchronisieren entfernter Dateien konfigurieren"
+
+msgid "Automatically upload edited files back to the remote host when saved"
+msgstr "Bearbeitete Dateien beim Speichern automatisch wieder auf den entfernten Host hochladen"
+
+msgid "Large File Open Warning (MiB)"
+msgstr "Warnung beim Öffnen großer Dateien (MiB)"
+
+msgid "Prompt before downloading and opening files larger than this size in MiB (0 to disable)"
+msgstr "Vor dem Herunterladen und Öffnen von Dateien größer als dieser Wert in MiB nachfragen (0 zum Deaktivieren)"
+
+msgid "Sync Modified Files"
+msgstr "Geänderte Dateien synchronisieren"
+
+#, python-brace-format
+msgid "Already downloading {name}…"
+msgstr "{name} wird bereits heruntergeladen…"
+
+msgid "Open Large File?"
+msgstr "Große Datei öffnen?"
+
+#, python-brace-format
+msgid ""
+"\"{name}\" is {size}, which exceeds the {limit} MiB warning threshold.\n"
+"\n"
+"Download and open it anyway?"
+msgstr ""
+"„{name}“ ist {size} groß und überschreitet den Warnschwellenwert von {limit} MiB.\n"
+"\n"
+"Trotzdem herunterladen und öffnen?"
+
+#, python-brace-format
+msgid "Opening {name}…"
+msgstr "{name} wird geöffnet…"
+
+#, python-brace-format
+msgid "Opening {name}… {pct}% ({cur} / {tot})"
+msgstr "{name} wird geöffnet… {pct}% ({cur} / {tot})"
+
+#, python-brace-format
+msgid "Opening {name}… ({cur})"
+msgstr "{name} wird geöffnet… ({cur})"
+
+#, python-brace-format
+msgid "Cancelled opening {name}"
+msgstr "Öffnen von {name} abgebrochen"
+
+#, python-brace-format
+msgid "Opened {name} (cached)"
+msgstr "{name} geöffnet (Zwischenspeicher)"
+
+#, python-brace-format
+msgid "Opened {name}"
+msgstr "{name} geöffnet"
+
+#, python-brace-format
+msgid "Failed to open {name}: {err}"
+msgstr "Öffnen von {name} fehlgeschlagen: {err}"
+
+#, python-brace-format
+msgid "{name} modified — use Sync Modified Files to upload"
+msgstr "{name} geändert — zum Hochladen „Geänderte Dateien synchronisieren“ verwenden"
+
+#, python-brace-format
+msgid "Syncing {name}…"
+msgstr "{name} wird synchronisiert…"
+
+#, python-brace-format
+msgid "Synced {name}"
+msgstr "{name} synchronisiert"
+
+msgid "No modified files to sync"
+msgstr "Keine geänderten Dateien zu synchronisieren"
+
+#, python-brace-format
+msgid "Syncing {n} modified files…"
+msgstr "{n} geänderte Dateien werden synchronisiert…"
+
+#, python-brace-format
+msgid "Synced {ok}/{tot} files ({err} failed)"
+msgstr "{ok}/{tot} Dateien synchronisiert ({err} fehlgeschlagen)"
+
+#, python-brace-format
+msgid "Synced {n} files"
+msgstr "{n} Dateien synchronisiert"
+
+

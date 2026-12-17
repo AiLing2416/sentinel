@@ -2744,4 +2744,92 @@ msgstr "灰藍色"
 msgid "Custom"
 msgstr "自訂"
 
+msgid "Configure remote file opening and sync behavior"
+msgstr "設定遠端檔案的開啟與同步行為"
+
+msgid "Automatically upload edited files back to the remote host when saved"
+msgstr "儲存已編輯的檔案時自動上傳回遠端主機"
+
+msgid "Large File Open Warning (MiB)"
+msgstr "大檔案開啟警告 (MiB)"
+
+msgid "Prompt before downloading and opening files larger than this size in MiB (0 to disable)"
+msgstr "下載並開啟大於此 MiB 閾值的檔案前進行提示（設為 0 停用）"
+
+msgid "Sync Modified Files"
+msgstr "同步已修改檔案"
+
+#, python-brace-format
+msgid "Already downloading {name}…"
+msgstr "正在下載 {name}…"
+
+msgid "Open Large File?"
+msgstr "開啟大檔案？"
+
+#, python-brace-format
+msgid ""
+"\"{name}\" is {size}, which exceeds the {limit} MiB warning threshold.\n"
+"\n"
+"Download and open it anyway?"
+msgstr ""
+"「{name}」大小為 {size}，超過了 {limit} MiB 的警告閾值。\n"
+"\n"
+"仍要下載並開啟嗎？"
+
+#, python-brace-format
+msgid "Opening {name}…"
+msgstr "正在開啟 {name}…"
+
+#, python-brace-format
+msgid "Opening {name}… {pct}% ({cur} / {tot})"
+msgstr "正在開啟 {name}… {pct}% ({cur} / {tot})"
+
+#, python-brace-format
+msgid "Opening {name}… ({cur})"
+msgstr "正在開啟 {name}… ({cur})"
+
+#, python-brace-format
+msgid "Cancelled opening {name}"
+msgstr "已取消開啟 {name}"
+
+#, python-brace-format
+msgid "Opened {name} (cached)"
+msgstr "已開啟 {name}（已快取）"
+
+#, python-brace-format
+msgid "Opened {name}"
+msgstr "已開啟 {name}"
+
+#, python-brace-format
+msgid "Failed to open {name}: {err}"
+msgstr "開啟 {name} 失敗：{err}"
+
+#, python-brace-format
+msgid "{name} modified — use Sync Modified Files to upload"
+msgstr "{name} 已修改 — 請使用「同步已修改檔案」上傳"
+
+#, python-brace-format
+msgid "Syncing {name}…"
+msgstr "正在同步 {name}…"
+
+#, python-brace-format
+msgid "Synced {name}"
+msgstr "已同步 {name}"
+
+msgid "No modified files to sync"
+msgstr "沒有需要同步的已修改檔案"
+
+#, python-brace-format
+msgid "Syncing {n} modified files…"
+msgstr "正在同步 {n} 個已修改檔案…"
+
+#, python-brace-format
+msgid "Synced {ok}/{tot} files ({err} failed)"
+msgstr "已同步 {ok}/{tot} 個檔案（{err} 個失敗）"
+
+#, python-brace-format
+msgid "Synced {n} files"
+msgstr "已同步 {n} 個檔案"
+
+
 
