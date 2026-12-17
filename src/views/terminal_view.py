@@ -1271,7 +1271,10 @@ class TerminalTab(Gtk.Box):
         b"\033[?7h"     # Enable auto-wrap (DECAWM)
         b"\033[?1l"     # Normal cursor keys (DECCKM)
         b"\033[?2004l"  # Disable bracketed paste
-        b"\033[?1000l\033[?1002l\033[?1003l\033[?1006l"  # Disable mouse tracking
+        b"\033[?1004l"  # Disable focus event reporting (FocusIn/FocusOut)
+        # Disable all mouse tracking & encoding modes
+        b"\033[?9l\033[?1000l\033[?1001l\033[?1002l\033[?1003l"
+        b"\033[?1005l\033[?1006l\033[?1015l\033[?1016l"
         b"\033[?25h"    # Show cursor
         b"\033[0m"      # Reset SGR attributes
     )
