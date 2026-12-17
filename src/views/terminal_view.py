@@ -1899,6 +1899,8 @@ class TerminalTabView:
             child = page.get_child()
             if hasattr(child, "apply_terminal_config"):
                 child.apply_terminal_config()
+            if hasattr(child, "refresh_sftp_config"):
+                child.refresh_sftp_config()
             if hasattr(child, "title"):
                 page.set_title(child.title)
 

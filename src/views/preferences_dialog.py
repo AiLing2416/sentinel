@@ -57,6 +57,54 @@ TAB_TITLE_STYLES = [
     (_("Connection Alias"), "alias"),
 ]
 
+DEFAULT_SFTP_LARGE_FILE_THRESHOLD = 10
+
+
+def get_sftp_auto_sync() -> bool:
+    """Return whether SFTP edited files should auto-sync on save (default True)."""
+    db = Database()
+    try:
+        db.open()
+        raw = db.get_meta("sftp_auto_sync", "true")
+        return raw != "false"
+    except Exception:
+        return True
+    finally:
+        try:
+            db.close()
+        except Exception:
+            pass
+
+
+def get_sftp_large_file_config() -> tuple[int, int]:
+    """Return (threshold_mib, threshold_bytes) for SFTP large-file open protection.
+
+    When threshold_mib <= 0, protection is disabled and threshold_bytes is 0.
+    """
+    db = Database()
+    try:
+        db.open()
+        raw_val = db.get_meta(
+            "sftp_large_file_threshold",
+            str(DEFAULT_SFTP_LARGE_FILE_THRESHOLD),
+        )
+    except Exception:
+        raw_val = str(DEFAULT_SFTP_LARGE_FILE_THRESHOLD)
+    finally:
+        try:
+            db.close()
+        except Exception:
+            pass
+
+    try:
+        value = max(0, int(raw_val))
+    except (TypeError, ValueError):
+        value = DEFAULT_SFTP_LARGE_FILE_THRESHOLD
+
+    if value <= 0:
+        return 0, 0
+    return value, value * 1024 * 1024
+
 
 class PreferencesWindow(Adw.Window):
     """A standalone window for managing Application Preferences."""
@@ -237,6 +285,33 @@ class PreferencesWindow(Adw.Window):
         network_group.add(self._fast_timeout_row)
         page.add(network_group)
 
+        # ── Group 4: SFTP ──────────────────────────────────────
+        sftp_group = Adw.PreferencesGroup(
+            title=_("SFTP"),
+            description=_("Configure remote file opening and sync behavior"),
+        )
+
+        self._sftp_auto_sync_row = Adw.SwitchRow(
+            title=_("Auto-sync on Save"),
+            subtitle=_("Automatically upload edited files back to the remote host when saved"),
+        )
+        self._sftp_auto_sync_handler = self._sftp_auto_sync_row.connect(
+            "notify::active", self._on_sftp_auto_sync_changed
+        )
+        sftp_group.add(self._sftp_auto_sync_row)
+
+        self._sftp_large_threshold_row = Adw.SpinRow.new_with_range(0, 10240, 1)
+        self._sftp_large_threshold_row.set_title(_("Large File Open Warning (MiB)"))
+        self._sftp_large_threshold_row.set_subtitle(
+            _("Prompt before downloading and opening files larger than this size in MiB (0 to disable)")
+        )
+        self._sftp_large_threshold_handler = self._sftp_large_threshold_row.connect(
+            "notify::value", self._on_sftp_large_threshold_changed
+        )
+        sftp_group.add(self._sftp_large_threshold_row)
+
+        page.add(sftp_group)
+
         # Wrap in ScrolledWindow
         scroll = Gtk.ScrolledWindow()
         scroll.set_child(page)
@@ -345,6 +420,24 @@ class PreferencesWindow(Adw.Window):
         saved_fast_timeout = int(self._db.get_meta("network_fast_timeout", "5"))
         self._fast_timeout_row.set_value(saved_fast_timeout)
 
+        # Load SFTP Auto-sync on Save & Large File Warning Threshold
+        saved_sftp_auto_sync = self._db.get_meta("sftp_auto_sync", "true") != "false"
+        self._sftp_auto_sync_row.set_active(saved_sftp_auto_sync)
+
+        try:
+            saved_large_threshold = max(
+                0,
+                int(
+                    self._db.get_meta(
+                        "sftp_large_file_threshold",
+                        str(DEFAULT_SFTP_LARGE_FILE_THRESHOLD),
+                    )
+                ),
+            )
+        except (TypeError, ValueError):
+            saved_large_threshold = DEFAULT_SFTP_LARGE_FILE_THRESHOLD
+        self._sftp_large_threshold_row.set_value(saved_large_threshold)
+
         self._block_signals(False)
 
     def _block_signals(self, block: bool) -> None:
@@ -362,6 +455,8 @@ class PreferencesWindow(Adw.Window):
             self._hyperlinks_row.handler_block(self._hyperlinks_handler)
             self._search_keys_row.handler_block(self._search_keys_handler)
             self._fast_timeout_row.handler_block(self._fast_timeout_handler)
+            self._sftp_auto_sync_row.handler_block(self._sftp_auto_sync_handler)
+            self._sftp_large_threshold_row.handler_block(self._sftp_large_threshold_handler)
         else:
             self._scheme_row.handler_unblock(self._scheme_handler)
             self._tab_title_row.handler_unblock(self._tab_title_handler)
@@ -376,6 +471,8 @@ class PreferencesWindow(Adw.Window):
             self._hyperlinks_row.handler_unblock(self._hyperlinks_handler)
             self._search_keys_row.handler_unblock(self._search_keys_handler)
             self._fast_timeout_row.handler_unblock(self._fast_timeout_handler)
+            self._sftp_auto_sync_row.handler_unblock(self._sftp_auto_sync_handler)
+            self._sftp_large_threshold_row.handler_unblock(self._sftp_large_threshold_handler)
 
     def _set_bell_sound_options(
         self, options: list[BellSoundOption], selected_id: str
@@ -521,6 +618,15 @@ class PreferencesWindow(Adw.Window):
     def _on_fast_timeout_changed(self, *args) -> None:
         val = int(self._fast_timeout_row.get_value())
         self._db.set_meta("network_fast_timeout", str(val))
+
+    def _on_sftp_auto_sync_changed(self, *args) -> None:
+        val = "true" if self._sftp_auto_sync_row.get_active() else "false"
+        self._db.set_meta("sftp_auto_sync", val)
+        self._notify_terminal_config_changed()
+
+    def _on_sftp_large_threshold_changed(self, *args) -> None:
+        val = max(0, int(self._sftp_large_threshold_row.get_value()))
+        self._db.set_meta("sftp_large_file_threshold", str(val))
 
     def _notify_terminal_config_changed(self) -> None:
         app = self.get_application()

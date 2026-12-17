@@ -389,15 +389,44 @@ class SftpService:
 
     # ── Single-file transfers (edit workflow) ────────────────────────
 
-    async def get_file(self, remote_path: str, local_path: str) -> None:
-        """Download a single file.  Used by the edit workflow."""
+    async def get_file(
+        self,
+        remote_path: str,
+        local_path: str,
+        progress_cb: ProgressCallback | None = None,
+    ) -> None:
+        """Download a single file with optional progress reporting. Used by the edit workflow."""
         async with self._xfer_sem:
-            await self._sftp.get(remote_path, local_path)
+            await self._sftp.get(
+                remote_path,
+                local_path,
+                progress_handler=_progress_adapter(progress_cb) if progress_cb else None,
+            )
 
-    async def put_file(self, local_path: str, remote_path: str) -> None:
-        """Upload a single file.  Used to sync edits back to remote."""
+    async def put_file(
+        self,
+        local_path: str,
+        remote_path: str,
+        progress_cb: ProgressCallback | None = None,
+    ) -> None:
+        """Upload a single file with optional progress reporting. Used to sync edits back to remote."""
         async with self._xfer_sem:
-            await self._sftp.put(local_path, remote_path)
+            await self._sftp.put(
+                local_path,
+                remote_path,
+                progress_handler=_progress_adapter(progress_cb) if progress_cb else None,
+            )
+
+    async def stat_file(self, remote_path: str) -> tuple[float, int] | None:
+        """Return (mtime, size) for *remote_path*, or None if unavailable."""
+        try:
+            async with self._ctrl_lock:
+                attrs = await self._sftp.stat(remote_path)
+            mtime = float(attrs.mtime) if attrs.mtime is not None else 0.0
+            size = int(attrs.size) if attrs.size is not None else -1
+            return mtime, size
+        except Exception:
+            return None
 
     # ── Internal helpers ─────────────────────────────────────────────
 

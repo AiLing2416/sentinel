@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import gettext
+import hashlib
 import json
 import logging
 import os
@@ -34,8 +35,6 @@ from db.database import Database
 
 _ = gettext.gettext
 logger = logging.getLogger(__name__)
-
-MAX_DIRECT_EDIT_BYTES = 200 * 1024 * 1024   # 200 MB soft limit
 
 
 # ---------------------------------------------------------------------------
@@ -109,15 +108,18 @@ class SftpFile(GObject.Object):
 
 @dataclass
 class EditSession:
-    """Tracks one externally-opened file for auto-sync."""
-    local_path:  str
-    remote_path: str
-    filename:    str
-    mtime:       float
-    monitor:     Gio.FileMonitor
-    directory:   str                    # The directory being monitored
-    pending:     bool = False           # True while a sync-confirm dialog is open
-    timer_id:    int = 0                # GSourse ID for debouncing
+    """Tracks one externally-opened file for auto-sync and cache reuse."""
+    local_path:   str
+    remote_path:  str
+    filename:     str
+    mtime:        float
+    monitor:      Gio.FileMonitor
+    directory:    str                    # The directory being monitored
+    remote_mtime: float = 0.0            # Remote mtime at last download/sync
+    remote_size:  int = -1               # Remote size at last download/sync
+    dirty:        bool = False           # True when local file has unsynced edits
+    pending:      bool = False           # True while a sync-confirm dialog is open
+    timer_id:     int = 0                # GSource ID for debouncing
 
 
 @dataclass
@@ -411,8 +413,10 @@ class SftpTab(Gtk.Box):
         self._history_idx:   int       = -1
         self._all_items:     list[SftpFile] = []
         self._edit_sessions: dict[str, EditSession] = {}   # keyed by local_path
+        self._active_opens:  dict[str, str] = {}           # remote_path -> task_id
         self._show_hidden  = False
-        self._auto_sync    = True # Default to True for better UX
+        from views.preferences_dialog import get_sftp_auto_sync
+        self._auto_sync    = get_sftp_auto_sync()
         self._search_query = ""
         self._context_terminal_dir: Optional[str] = None
         self._context_paste_dir: Optional[str] = None
@@ -454,12 +458,29 @@ class SftpTab(Gtk.Box):
         """Expose connection so TerminalTabView can track this tab."""
         return self._conn
 
+    def refresh_sftp_config(self) -> None:
+        """Reload SFTP preferences (e.g., Auto-sync on Save) and update UI actions."""
+        from views.preferences_dialog import get_sftp_auto_sync
+        self._auto_sync = get_sftp_auto_sync()
+        self._update_sync_all_action()
+
+    def _update_sync_all_action(self) -> None:
+        """Enable manual sync only when Auto-sync on Save is off and files are modified."""
+        act = self._ag.lookup_action("sync-all") if hasattr(self, "_ag") else None
+        if act is None:
+            return
+        has_dirty = any(es.dirty for es in self._edit_sessions.values())
+        act.set_enabled((not self._auto_sync) and self._connected and has_dirty)
+
     # ── Public lifecycle ────────────────────────────────────────────
 
     def terminate(self) -> None:
         """Clean up monitors, temp files, FUSE mount and SSH connection."""
         logger.info("SftpTab[%s]: terminating", self._conn.hostname)
         self._connected = False
+        for task_id in list(self._active_opens.values()):
+            self._cancel_task(task_id)
+        self._active_opens.clear()
         for es in list(self._edit_sessions.values()):
             es.monitor.cancel()
             if es.timer_id:
@@ -593,8 +614,8 @@ class SftpTab(Gtk.Box):
         view_btn = Gtk.MenuButton(icon_name="view-more-symbolic")
         view_btn.set_tooltip_text(_("View options"))
         view_m = Gio.Menu()
-        view_m.append(_("Show Hidden Files"), "sftp.show-hidden")
-        view_m.append(_("Auto-sync on Save"),  "sftp.auto-sync")
+        view_m.append(_("Show Hidden Files"),   "sftp.show-hidden")
+        view_m.append(_("Sync Modified Files"), "sftp.sync-all")
         view_btn.set_menu_model(view_m)
         tb.append(view_btn)
 
@@ -709,6 +730,20 @@ class SftpTab(Gtk.Box):
         self._status_lbl.add_css_class("caption")
         sb.append(self._status_lbl)
 
+        self._open_progress = Gtk.ProgressBar()
+        self._open_progress.set_valign(Gtk.Align.CENTER)
+        self._open_progress.set_size_request(120, -1)
+        self._open_progress.set_visible(False)
+        sb.append(self._open_progress)
+
+        self._open_cancel_btn = Gtk.Button(label=_("Cancel"))
+        self._open_cancel_btn.add_css_class("flat")
+        self._open_cancel_btn.add_css_class("caption")
+        self._open_cancel_btn.set_valign(Gtk.Align.CENTER)
+        self._open_cancel_btn.set_visible(False)
+        self._open_cancel_btn.connect("clicked", self._on_cancel_active_open)
+        sb.append(self._open_cancel_btn)
+
         self.append(sb)
 
     def _build_context_menu(self) -> Gio.Menu:
@@ -770,6 +805,7 @@ class SftpTab(Gtk.Box):
             ("remove",            lambda *_: self._remove_selected()),
             ("download",          lambda *_: self._download_selected()),
             ("sync-back",         lambda *_: self._sync_selected()),
+            ("sync-all",          lambda *_: self._sync_all_modified()),
             ("upload-files",      lambda *_: self._upload_files()),
             ("upload-folder",     lambda *_: self._upload_folder()),
             ("new-file",          lambda *_: self._new_entry(is_folder=False)),
@@ -781,7 +817,7 @@ class SftpTab(Gtk.Box):
         conn_required = {
             "upload-files", "upload-folder", "new-file", "new-folder",
             "refresh", "copy-current-path", "open-terminal",
-            "cut", "copy", "paste", "properties",
+            "cut", "copy", "paste", "properties", "sync-all",
         }
         for name, cb in simple:
             act = Gio.SimpleAction.new(name, None)
@@ -791,7 +827,7 @@ class SftpTab(Gtk.Box):
             self._ag.add_action(act)
 
         # Stateful toggles
-        for name, attr in (("show-hidden", "_show_hidden"), ("auto-sync", "_auto_sync")):
+        for name, attr in (("show-hidden", "_show_hidden"),):
             act = Gio.SimpleAction.new_stateful(
                 name, None, GLib.Variant.new_boolean(getattr(self, attr))
             )
@@ -1764,7 +1800,7 @@ class SftpTab(Gtk.Box):
         if item.is_dir:
             self._load_path(os.path.join(self._current_path, item.name))
         else:
-            self._run_async(self._do_edit(item, use_chooser=False))
+            self._open_item(item, use_chooser=False)
 
     # ── Right-click ─────────────────────────────────────────────────
 
@@ -1865,96 +1901,43 @@ class SftpTab(Gtk.Box):
 
     # ── Open / Edit ─────────────────────────────────────────────────
 
-    async def _do_edit(self, item: SftpFile, use_chooser: bool = False) -> None:
-        """Download for edit using EXISTING session and launch app."""
-        remote_path = os.path.join(self._current_path, item.name)
-        GLib.idle_add(lambda: self._set_loading(True, _("Opening for edit…")))
-        
-        try:
-            # Generate a local path in the edit cache
-            # (Note: we use a unique subfolder per file to avoid collisions)
-            import hashlib
-            h = hashlib.md5(remote_path.encode()).hexdigest()[:16]
-            edit_dir = os.path.join(
-                GLib.get_user_cache_dir(), "sentinel", "edit", 
-                self._conn.id, h
-            )
-            os.makedirs(edit_dir, exist_ok=True)
-            local_path = os.path.join(edit_dir, item.name)
-            
-            logger.info("SFTP Session reuse: downloading %s for edit", remote_path)
-            # Reusing the existing SFTP session is MUCH faster than rclone copyto
-            await self._backend.get_file(remote_path, local_path)
-            
-            # Start monitoring the directory to catch renames (atomic saves)
-            self._start_edit_monitor(local_path, remote_path, item.name)
-            
-            if not use_chooser:
-                # FAST: Launch application via Portal directly
-                self._open_via_portal(local_path, ask=False)
-            else:
-                # REPLICA CHOOSER: Show custom app selection to avoid GNOME security smart design
-                mime_type = self._get_mime_type(local_path)
-                self._show_app_chooser(local_path, item.name, mime_type)
-            
-            GLib.idle_add(lambda: self._set_loading(False, _("Ready")))
-        except Exception as exc:
-            msg = str(exc)
-            logger.error("Edit failed: %s", msg)
-            GLib.idle_add(lambda: self._set_loading(False, msg))
-
-    def _get_mime_type(self, path: str) -> str:
-        try:
-            # 1. First try simple name/extension match
-            f = Gio.File.new_for_path(path)
-            info = f.query_info("standard::content-type", Gio.FileQueryInfoFlags.NONE, None)
-            content_type = info.get_content_type()
-            
-            # 2. If it's generic octet-stream, try to sniff content for text
-            if content_type in (None, "application/octet-stream", "application/x-zerosize", "unknown"):
-                try:
-                    with open(path, "rb") as bf:
-                        chunk = bf.read(1024)
-                        if chunk:
-                            # Use GLib to guess from data
-                            guessed_type, uncertainty = Gio.content_type_guess(path, chunk)
-                            if not uncertainty:
-                                content_type = guessed_type
-                except Exception:
-                    pass
-            
-            # 3. Text fallback for extensionless files (very common for development files like 'print', 'README')
-            if content_type in (None, "application/octet-stream") and "." not in os.path.basename(path):
-                content_type = "text/plain"
-                
-            return content_type or "application/octet-stream"
-        except Exception:
-            return "application/octet-stream"
-
-    def _show_app_chooser(self, local_path: str, filename: str, mime_type: str) -> None:
-        """Show a custom app chooser dialog to avoid Portal restrictions."""
-        from views.dialogs import AppChooserReplica
-        
-        def _on_app_selected(app_info: Gio.AppInfo | None):
-            if app_info:
-                logger.info("SFTP: Selected app %s", app_info.get_name())
-                try:
-                    # Launch via our host bridge which handles portal sharing
-                    self._launch_app_on_host_path(app_info, local_path)
-                except Exception as e:
-                    logger.error("SFTP: App launch failed: %s", e)
-                    GLib.idle_add(lambda: self._set_loading(False, str(e)))
-            else:
-                # User chose "Use system chooser..." -> Fallback to Host Portal
-                self._run_portal_fallback(local_path, True, mime_type)
-
-        chooser = AppChooserReplica(
-            self.get_root(), 
-            filename, 
-            mime_type, 
-            _on_app_selected
+    def _get_edit_local_path(self, remote_path: str, filename: str) -> str:
+        """Compute a collision-free local cache path for a remote file."""
+        h = hashlib.md5(remote_path.encode()).hexdigest()[:16]
+        edit_dir = os.path.join(
+            GLib.get_user_cache_dir(), "sentinel", "edit",
+            self._conn.id, h,
         )
-        chooser.present()
+        os.makedirs(edit_dir, exist_ok=True)
+        return os.path.join(edit_dir, filename)
+
+    def _update_open_bar_ui(
+        self,
+        visible: bool,
+        fraction: float | None = None,
+        message: str | None = None,
+    ) -> None:
+        """Update the inline progress bar and cancel button in the status bar."""
+        if visible:
+            self._open_progress.set_visible(True)
+            self._open_cancel_btn.set_visible(True)
+            if fraction is None:
+                self._open_progress.pulse()
+            else:
+                self._open_progress.set_fraction(min(1.0, max(0.0, fraction)))
+            self._set_loading(True, message)
+        else:
+            self._open_progress.set_visible(False)
+            self._open_cancel_btn.set_visible(False)
+            self._set_loading(False, message)
+
+    def _on_cancel_active_open(self, *_args) -> None:
+        """Cancel the most recent active open-download task."""
+        if not self._active_opens:
+            self._update_open_bar_ui(False)
+            return
+        for task_id in list(self._active_opens.values()):
+            self._cancel_task(task_id)
 
     def _open_selected(self, use_chooser: bool) -> None:
         selected = self._get_selected_items()
@@ -1970,180 +1953,238 @@ class SftpTab(Gtk.Box):
             if not use_chooser:
                 self._load_path(os.path.join(self._current_path, item.name))
             return
-        self._run_async(self._do_edit(item, use_chooser=use_chooser))
+        self._open_item(item, use_chooser=use_chooser)
 
-    def _open_via_portal(self, local_path: str, ask: bool) -> None:
-        """Professional bridge: Share via Document Portal to trigger Host-side Full Chooser."""
-        logger.info("SFTP: Opening via Host Bridge %s (ask=%s)", local_path, ask)
-        
-        # Determine MIME hint
-        content_type = "application/octet-stream"
-        try:
-            f = Gio.File.new_for_path(local_path)
-            info = f.query_info("standard::content-type", Gio.FileQueryInfoFlags.NONE, None)
-            content_type = info.get_content_type()
-            if content_type in ("application/x-zerosize", "application/octet-stream"):
-                guessed, _ = Gio.content_type_guess(local_path, None)
-                if guessed: content_type = guessed
-        except Exception: pass
+    def _open_item(self, item: SftpFile, use_chooser: bool) -> None:
+        """Open a remote file using smart cache reuse, large-file guard, and Gtk.FileLauncher."""
+        remote_path = os.path.join(self._current_path, item.name)
 
-        if not self._is_flatpak:
-            # Native: just use standard portal
-            self._do_call_portal_v3("", local_path, ask, content_type)
+        if remote_path in self._active_opens:
+            self._set_status(_("Already downloading {name}…").format(name=item.name))
             return
 
-        # ── Custom Application Chooser for Flatpak ──
-        if ask:
-             try:
-                 GLib.idle_add(lambda: self._show_app_chooser(local_path, os.path.basename(local_path), content_type))
-                 return
-             except Exception as e:
-                 logger.error("SFTP: Failed to show custom app chooser: %s", e)
-                 # Fallback to portal below...
-        
-        try:
-            # First, we need to add the file to the document portal
-            fd = os.open(local_path, os.O_RDONLY)
-            fd_list = Gio.UnixFDList.new_from_array([fd])
-            
-            conn = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-            
-            # org.freedesktop.portal.Documents.Add(o, b, b)
-            # o: FD, b: reuse_existing, b: persistent
-            var = GLib.Variant("(hbb)", (0, True, False))
-            
-            def _on_doc_added(obj, res):
-                try:
-                    out_var, _ = obj.call_with_unix_fd_list_finish(res)
-                    doc_id = out_var.get_child_value(0).get_string()
-                    logger.info("SFTP: Shared via Document Portal: %s", doc_id)
-                    
-                    # Construct the host-side path
-                    # Document portal paths follow /run/user/$UID/doc/$DOC_ID/$BASENAME
-                    import getpass
-                    uid = os.getuid()
-                    basename = os.path.basename(local_path)
-                    host_path = f"/run/user/{uid}/doc/{doc_id}/{basename}"
-                    
-                    # Trigger host-side launch
-                    import subprocess
-                    if not ask:
-                        # FAST TRACK: Just open with host's default
-                        cmd = ["flatpak-spawn", "--host", "xdg-open", host_path]
-                        subprocess.Popen(cmd)
-                        logger.info("SFTP: Host-side default launch: %s", host_path)
-                    else:
-                        # Use host gdbus to trigger the Portal's own chooser on the host
-                        # This is the "security smart design" part.
-                        gdbus_cmd = [
-                            "flatpak-spawn", "--host", "gdbus", "call", "--session",
-                            "--dest", "org.freedesktop.portal.Desktop",
-                            "--object-path", "/org/freedesktop/portal/desktop",
-                            "--method", "org.freedesktop.portal.OpenURI.OpenURI",
-                            "", # parent_window
-                            f"file://{host_path}",
-                            "{'ask': <true>}"
-                        ]
-                        subprocess.Popen(gdbus_cmd)
-                        logger.info("SFTP: Host-side portal chooser triggered via gdbus: %s", host_path)
+        local_path = self._get_edit_local_path(remote_path, item.name)
 
-                except Exception as e:
-                    logger.error("SFTP: Document Portal sharing failed: %s", e)
-                    self._do_call_portal_v3("", local_path, ask, content_type)
-                finally:
-                    try: os.close(fd)
-                    except OSError: pass
+        # Smart cache hit: reuse local file immediately if remote mtime & size match
+        session = self._edit_sessions.get(local_path)
+        if (
+            session is not None
+            and os.path.isfile(local_path)
+            and session.remote_mtime == float(item.mtime)
+            and session.remote_size == int(item.size)
+        ):
+            logger.info("SFTP: Cache hit for %s", remote_path)
+            self._launch_local_file(local_path, use_chooser, item.name, cached=True)
+            return
 
-            conn.call_with_unix_fd_list(
-                "org.freedesktop.portal.Documents",
-                "/org/freedesktop/portal/documents",
-                "org.freedesktop.portal.Documents",
-                "Add",
-                var,
-                None,
-                Gio.DBusCallFlags.NONE,
-                -1,
-                fd_list,
-                None,
-                _on_doc_added
+        # Large-file open protection (configurable in Preferences, MiB)
+        from views.preferences_dialog import get_sftp_large_file_config
+        limit_mib, limit_bytes = get_sftp_large_file_config()
+        if limit_bytes > 0 and item.size > limit_bytes:
+            size_in_mib = f"{item.size / (1024 * 1024):.1f} MiB"
+            from views.dialogs import prompt_confirmation
+            prompt_confirmation(
+                self.get_root(),
+                _("Open Large File?"),
+                _(
+                    '"{name}" is {size}, which exceeds the {limit} MiB warning threshold.\n\n'
+                    "Download and open it anyway?"
+                ).format(
+                    name=item.name,
+                    size=size_in_mib,
+                    limit=limit_mib,
+                ),
+                _("Open"),
+                False,
+                lambda yes: (
+                    self._start_download_and_open(item, remote_path, local_path, use_chooser)
+                    if yes else None
+                ),
             )
-        except Exception as e:
-            logger.error("SFTP: Bridge setup failed: %s", e)
-            self._do_call_portal_v3("", local_path, ask, content_type)
+            return
 
-    def _do_call_portal(self, handle: str, local_path: str, ask: bool, mime_type: str) -> None:
-        import os
-        fd = -1
-        try:
-            # Try high-privilege access first for editors
+        self._start_download_and_open(item, remote_path, local_path, use_chooser)
+
+    def _start_download_and_open(
+        self,
+        item: SftpFile,
+        remote_path: str,
+        local_path: str,
+        use_chooser: bool,
+    ) -> None:
+        """Download *remote_path* to *local_path* with progress/cancel, then launch."""
+        task = self._register_task(item.name, "download", total_bytes=max(0, int(item.size)))
+        self._active_opens[remote_path] = task.task_id
+        self._update_open_bar_ui(
+            True,
+            fraction=0.0 if item.size > 0 else None,
+            message=_("Opening {name}…").format(name=item.name),
+        )
+
+        last_ui_ts = [0.0]
+
+        def _on_progress(cur: int, total: int, _filename: str = "") -> None:
+            eff_total = total if total > 0 else int(item.size)
+            self._on_task_progress(task.task_id, cur, eff_total, item.name)
+            now = time.monotonic()
+            if now - last_ui_ts[0] < 0.15 and cur < eff_total:
+                return
+            last_ui_ts[0] = now
+            if eff_total > 0:
+                frac = min(1.0, max(0.0, cur / eff_total))
+                pct = int(frac * 100)
+                msg = _("Opening {name}… {pct}% ({cur} / {tot})").format(
+                    name=item.name,
+                    pct=pct,
+                    cur=self._format_bytes(cur),
+                    tot=self._format_bytes(eff_total),
+                )
+            else:
+                frac = None
+                msg = _("Opening {name}… ({cur})").format(
+                    name=item.name,
+                    cur=self._format_bytes(cur),
+                )
+            GLib.idle_add(lambda f=frac, m=msg: (
+                self._update_open_bar_ui(True, f, m)
+                if remote_path in self._active_opens else None
+            ))
+
+        async def _worker() -> None:
+            tmp_path = local_path + ".sentinel-part"
             try:
-                fd = os.open(local_path, os.O_RDWR)
-            except OSError:
-                fd = os.open(local_path, os.O_RDONLY)
+                logger.info("SFTP: Downloading %s for open/edit", remote_path)
+                await self._backend.get_file(remote_path, tmp_path, progress_cb=_on_progress)
+                os.replace(tmp_path, local_path)
 
-            fd_list = Gio.UnixFDList.new_from_array([fd])
-            
-            # The "secret" to the GNOME 50 full list is providing:
-            # 1. Parent window handle
-            # 2. explicit 'mime-type' hint (resolves "short list" issues)
-            # 3. 'writable' flag (triggers editor prioritization)
-            options = {
-                "ask":       GLib.Variant("b", ask),
-                "writable":  GLib.Variant("b", True),
-                "mime-type": GLib.Variant("s", mime_type),
-            }
-            
-            conn = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+                def _finish_open() -> bool:
+                    self._active_opens.pop(remote_path, None)
+                    self._on_task_finished(task.task_id, "completed")
+                    has_more = bool(self._active_opens)
+                    if not has_more:
+                        self._update_open_bar_ui(False)
+                    self._start_or_update_edit_monitor(
+                        local_path,
+                        remote_path,
+                        item.name,
+                        float(item.mtime),
+                        int(item.size),
+                    )
+                    self._launch_local_file(local_path, use_chooser, item.name, cached=False)
+                    return False
 
-            def _on_call_done(obj, res):
+                GLib.idle_add(_finish_open)
+            except asyncio.CancelledError:
                 try:
-                    obj.call_with_unix_fd_list_finish(res)
-                    logger.info("SFTP: Portal OpenFile call sent")
-                except Exception as e:
-                    logger.error("SFTP: Portal OpenFile failed: %s", e)
-                finally:
-                    try: os.close(fd)
-                    except OSError: pass
+                    if os.path.exists(tmp_path):
+                        os.remove(tmp_path)
+                except OSError:
+                    pass
 
-            conn.call_with_unix_fd_list(
-                "org.freedesktop.portal.Desktop",
-                "/org/freedesktop/portal/desktop",
-                "org.freedesktop.portal.OpenURI",
-                "OpenFile",
-                GLib.Variant("(sha{sv})", (handle, 0, options)),
-                None,
-                Gio.DBusCallFlags.NONE,
-                -1,
-                fd_list,
-                None,
-                _on_call_done
-            )
-        except Exception as exc:
-            logger.error("SFTP: Portal setup failed: %s", exc)
-            if fd >= 0:
-                try: os.close(fd)
-                except OSError: pass
-            self._fallback_open(local_path)
+                def _finish_cancel() -> bool:
+                    self._active_opens.pop(remote_path, None)
+                    self._on_task_finished(task.task_id, "cancelled")
+                    if not self._active_opens:
+                        self._update_open_bar_ui(
+                            False,
+                            message=_("Cancelled opening {name}").format(name=item.name),
+                        )
+                    return False
 
-    def _fallback_open(self, local_path: str) -> None:
-        import subprocess
-        cmd = ["flatpak-spawn", "--host", "xdg-open", local_path] if self._is_flatpak else ["xdg-open", local_path]
-        try:
-            logger.info("SFTP: Fallback open triggered")
-            subprocess.Popen(cmd)
-        except Exception as e:
-            logger.error("SFTP: Final fallback failed: %s", e)
+                GLib.idle_add(_finish_cancel)
+            except Exception as exc:
+                try:
+                    if os.path.exists(tmp_path):
+                        os.remove(tmp_path)
+                except OSError:
+                    pass
+                msg = str(exc)
+                logger.error("SFTP: Open download failed for %s: %s", remote_path, msg)
+
+                def _finish_error() -> bool:
+                    self._active_opens.pop(remote_path, None)
+                    self._on_task_finished(task.task_id, "failed", msg)
+                    if not self._active_opens:
+                        self._update_open_bar_ui(False, message=msg)
+                    return False
+
+                GLib.idle_add(_finish_error)
+
+        task.future = self._run_async(_worker())
+
+    def _launch_local_file(
+        self,
+        local_path: str,
+        use_chooser: bool,
+        filename: str,
+        cached: bool = False,
+    ) -> None:
+        """Launch *local_path* via Gtk.FileLauncher (standard XDG Portal on Flatpak/KDE/GNOME)."""
+        gfile = Gio.File.new_for_path(local_path)
+        launcher = Gtk.FileLauncher.new(gfile)
+        if hasattr(launcher, "set_always_ask"):
+            launcher.set_always_ask(use_chooser)
+        if hasattr(launcher, "set_writable"):
+            launcher.set_writable(True)
+
+        parent = self.get_root()
+        if not isinstance(parent, Gtk.Window):
+            parent = None
+
+        def _on_launch_done(obj: Gtk.FileLauncher, res: Gio.AsyncResult) -> None:
+            try:
+                obj.launch_finish(res)
+                if cached:
+                    self._set_status(_("Opened {name} (cached)").format(name=filename))
+                else:
+                    self._set_status(_("Opened {name}").format(name=filename))
+            except GLib.Error as err:
+                # User dismissing the system app chooser is normal, not an error
+                is_dismissed = (
+                    err.matches(Gtk.DialogError.quark(), Gtk.DialogError.DISMISSED)
+                    or err.matches(Gtk.DialogError.quark(), Gtk.DialogError.CANCELLED)
+                    or err.matches(Gio.io_error_quark(), Gio.IOErrorEnum.CANCELLED)
+                )
+                if is_dismissed:
+                    self._set_status(_("Cancelled"))
+                else:
+                    logger.error("SFTP: FileLauncher failed for %s: %s", filename, err.message)
+                    self._set_status(_("Failed to open {name}: {err}").format(
+                        name=filename, err=err.message
+                    ))
+            except Exception as exc:
+                logger.error("SFTP: FileLauncher unexpected error for %s: %s", filename, exc)
+                self._set_status(_("Failed to open {name}: {err}").format(
+                    name=filename, err=str(exc)
+                ))
+
+        launcher.launch(parent, None, _on_launch_done)
 
     # ── Edit monitor ────────────────────────────────────────────────
 
-    def _start_edit_monitor(
+    def _start_or_update_edit_monitor(
         self,
         local_path: str,
         remote_path: str,
         filename: str,
+        remote_mtime: float = 0.0,
+        remote_size: int = -1,
     ) -> None:
-        if local_path in self._edit_sessions:
-            return   # Already monitoring
+        """Start or refresh the directory file monitor (must run on GTK main thread)."""
+        try:
+            current_mtime = os.path.getmtime(local_path)
+        except OSError:
+            current_mtime = time.time()
+
+        existing = self._edit_sessions.get(local_path)
+        if existing is not None:
+            existing.mtime = current_mtime
+            existing.remote_mtime = remote_mtime
+            existing.remote_size = remote_size
+            existing.dirty = False
+            self._update_sync_all_action()
+            return
+
         try:
             # We monitor the DIRECTORY to catch atomic saves (rename-over)
             directory = os.path.dirname(local_path)
@@ -2154,9 +2195,11 @@ class SftpTab(Gtk.Box):
                 local_path=local_path,
                 remote_path=remote_path,
                 filename=filename,
-                mtime=os.path.getmtime(local_path),
+                mtime=current_mtime,
                 monitor=mon,
                 directory=directory,
+                remote_mtime=remote_mtime,
+                remote_size=remote_size,
             )
             mon.connect("changed", self._on_monitor_event, local_path)
             self._edit_sessions[local_path] = session
@@ -2193,6 +2236,8 @@ class SftpTab(Gtk.Box):
         if new_mtime <= session.mtime:
             return
         session.mtime = new_mtime
+        session.dirty = True
+        self._update_sync_all_action()
 
         # Debounce: wait 1 second after the last change (reduced for better sync)
         if session.timer_id:
@@ -2214,45 +2259,107 @@ class SftpTab(Gtk.Box):
         if self._auto_sync:
             self._do_sync_back(local_path)
             return
-        session.pending = True
-        from views.dialogs import prompt_confirmation
-        prompt_confirmation(
-            self.get_root(),
-            _("File Changed"),
-            _(f'Sync "{session.filename}" back to remote?'),
-            _("Sync"),
-            False,
-            lambda yes: self._on_sync_decision(local_path, yes),
+        self._update_sync_all_action()
+        self._set_status(
+            _("{name} modified — use Sync Modified Files to upload").format(
+                name=session.filename
+            )
         )
-
-    def _on_sync_decision(self, local_path: str, yes: bool) -> None:
-        session = self._edit_sessions.get(local_path)
-        if session:
-            session.pending = False
-        if yes:
-            self._do_sync_back(local_path)
 
     def _do_sync_back(self, local_path: str) -> None:
         session = self._edit_sessions.get(local_path)
         if session is None:
             return
-        self._set_loading(True, _("Syncing…"))
+        self._set_loading(True, _("Syncing {name}…").format(name=session.filename))
 
         async def _sync():
             try:
                 await self._backend.put_file(session.local_path, session.remote_path)
-                GLib.idle_add(lambda n=session.filename: self._set_loading(False, _(f"Synced {n}")))
+                remote_stat = await self._backend.stat_file(session.remote_path)
 
-                # Auto-refresh if the file belongs to the current directory
-                remote_dir = os.path.dirname(session.remote_path)
-                if remote_dir == self._current_path:
-                    GLib.idle_add(lambda: self._load_path(self._current_path))
+                def _on_synced() -> bool:
+                    try:
+                        session.mtime = os.path.getmtime(session.local_path)
+                    except OSError:
+                        pass
+                    if remote_stat is not None:
+                        session.remote_mtime, session.remote_size = remote_stat
+                    session.dirty = False
+                    self._update_sync_all_action()
+                    self._set_loading(False, _("Synced {name}").format(name=session.filename))
+                    remote_dir = os.path.dirname(session.remote_path)
+                    if remote_dir == self._current_path:
+                        self._load_path(self._current_path)
+                    return False
+
+                GLib.idle_add(_on_synced)
             except Exception as exc:
                 msg = str(exc)
                 logger.error("Sync-back failed: %s", msg)
                 GLib.idle_add(lambda: self._set_loading(False, msg))
 
         self._run_async(_sync())
+
+    def _sync_all_modified(self) -> None:
+        """Manually upload all opened files that have local modifications."""
+        if self._auto_sync or not self._connected:
+            return
+        dirty_sessions = [
+            es for es in self._edit_sessions.values()
+            if es.dirty and os.path.isfile(es.local_path)
+        ]
+        if not dirty_sessions:
+            self._update_sync_all_action()
+            self._set_status(_("No modified files to sync"))
+            return
+
+        if len(dirty_sessions) == 1:
+            self._do_sync_back(dirty_sessions[0].local_path)
+            return
+
+        total = len(dirty_sessions)
+        self._set_loading(True, _("Syncing {n} modified files…").format(n=total))
+
+        async def _sync_batch() -> None:
+            synced = 0
+            failed: list[str] = []
+            refresh_current = False
+            for session in dirty_sessions:
+                try:
+                    await self._backend.put_file(session.local_path, session.remote_path)
+                    remote_stat = await self._backend.stat_file(session.remote_path)
+                    try:
+                        session.mtime = os.path.getmtime(session.local_path)
+                    except OSError:
+                        pass
+                    if remote_stat is not None:
+                        session.remote_mtime, session.remote_size = remote_stat
+                    session.dirty = False
+                    synced += 1
+                    if os.path.dirname(session.remote_path) == self._current_path:
+                        refresh_current = True
+                except Exception as exc:
+                    logger.error("Batch sync-back failed for %s: %s", session.filename, exc)
+                    failed.append(session.filename)
+
+            def _finish_batch() -> bool:
+                self._update_sync_all_action()
+                if failed:
+                    self._set_loading(
+                        False,
+                        _("Synced {ok}/{tot} files ({err} failed)").format(
+                            ok=synced, tot=total, err=len(failed)
+                        ),
+                    )
+                else:
+                    self._set_loading(False, _("Synced {n} files").format(n=synced))
+                if refresh_current:
+                    self._load_path(self._current_path)
+                return False
+
+            GLib.idle_add(_finish_batch)
+
+        self._run_async(_sync_batch())
 
     def _sync_selected(self) -> None:
         """Manually trigger sync-back for the selected item."""
@@ -2880,83 +2987,3 @@ class SftpTab(Gtk.Box):
         action.set_state(GLib.Variant.new_boolean(new_val))
         if attr == "_show_hidden":
             self._refresh_store()
-    def _launch_app_on_host_path(self, app_info: Gio.AppInfo, local_path: str) -> None:
-        """Share with portal and then launch SPECIFIC app on host."""
-        basename = os.path.basename(local_path)
-        logger.info("SFTP: Preparing to launch host app %s on %s", app_info.get_name(), basename)
-        
-        try:
-            fd = os.open(local_path, os.O_RDONLY)
-            fd_list = Gio.UnixFDList.new_from_array([fd])
-            conn = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-            
-            def _on_doc_added(obj, res):
-                try:
-                    out_var, _ = obj.call_with_unix_fd_list_finish(res)
-                    doc_id = out_var.get_child_value(0).get_string()
-                    uid = os.getuid()
-                    host_path = f"/run/user/{uid}/doc/{doc_id}/{basename}"
-                    
-                    # Launch
-                    exe = app_info.get_commandline().split(" %")[0].replace('"', "").strip()
-                    logger.info("SFTP: Launching on host: %s %s", exe, host_path)
-                    
-                    import subprocess
-                    subprocess.Popen(["flatpak-spawn", "--host", exe, host_path])
-                except Exception as e:
-                    logger.error("SFTP: Host launch preparation failed: %s", e)
-                finally:
-                    # In async callback, ensure we close the captured fd
-                    try: os.close(fd or -1)
-                    except OSError: pass
-
-            conn.call_with_unix_fd_list(
-                "org.freedesktop.portal.Documents", "/org/freedesktop/portal/documents",
-                "org.freedesktop.portal.Documents", "Add",
-                GLib.Variant("(hbb)", (0, True, False)),
-                None, Gio.DBusCallFlags.NONE, -1, fd_list, None, _on_doc_added
-            )
-        except Exception as err:
-            logger.error("Failed to share for host launch: %s", err)
-
-    def _run_portal_fallback(self, local_path: str, ask: bool, content_type: str) -> None:
-        """Actual fallback to host's own OpenURI portal."""
-        # This repeats some of logic but is used for "Use system chooser..."
-        try:
-            fd = os.open(local_path, os.O_RDONLY)
-            fd_list = Gio.UnixFDList.new_from_array([fd])
-            conn = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-            
-            def _on_doc_added(obj, res):
-                try:
-                    out_var, _ = obj.call_with_unix_fd_list_finish(res)
-                    doc_id = out_var.get_child_value(0).get_string()
-                    uid = os.getuid()
-                    basename = os.path.basename(local_path)
-                    host_path = f"/run/user/{uid}/doc/{doc_id}/{basename}"
-                    
-                    import subprocess
-                    gdbus_cmd = [
-                        "flatpak-spawn", "--host", "gdbus", "call", "--session",
-                        "--dest", "org.freedesktop.portal.Desktop",
-                        "--object-path", "/org/freedesktop/portal/desktop",
-                        "--method", "org.freedesktop.portal.OpenURI.OpenURI",
-                        "", # parent_window
-                        f"file://{host_path}",
-                        "{'ask': <true>}"
-                    ]
-                    subprocess.Popen(gdbus_cmd)
-                    logger.info("SFTP: Triggered host portal fallback for %s", host_path)
-                except Exception as ex:
-                    logger.error("Portal fallback failed: %s", ex)
-                finally:
-                    try: os.close(fd)
-                    except OSError: pass
-
-            conn.call_with_unix_fd_list(
-                "org.freedesktop.portal.Documents", "/org/freedesktop/portal/documents",
-                "org.freedesktop.portal.Documents", "Add",
-                GLib.Variant("(hbb)", (0, True, False)),
-                None, Gio.DBusCallFlags.NONE, -1, fd_list, None, _on_doc_added
-            )
-        except Exception: pass
