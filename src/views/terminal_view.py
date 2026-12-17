@@ -152,6 +152,8 @@ class TerminalTab(Gtk.Box):
         self._read_only = False
         self._last_eof_time: float = 0
         self._reconnect_sid: int = 0
+        self._reconnect_prep_sid: int = 0
+        self._reconnect_prep_timer_id: int = 0
         self.is_remote = self._connection is not None
         # Output held back while the user is selecting text (VTE clears the
         # selection whenever the underlying content is rewritten)
@@ -1261,6 +1263,98 @@ class TerminalTab(Gtk.Box):
             return
         self._reconnect_sid = self._terminal.connect("commit", self._on_reconnect_key)
 
+    _RECONNECT_RESET_SEQ = (
+        b"\033[?1047l"  # Exit alternate screen without restoring stale cursor
+        b"\033[?6l"     # Disable origin mode (DECOM)
+        b"\033[r"       # Reset scroll region (DECSTBM) to full viewport
+        b"\033[4l"      # Disable insert mode (IRM)
+        b"\033[?7h"     # Enable auto-wrap (DECAWM)
+        b"\033[?1l"     # Normal cursor keys (DECCKM)
+        b"\033[?2004l"  # Disable bracketed paste
+        b"\033[?1000l\033[?1002l\033[?1003l\033[?1006l"  # Disable mouse tracking
+        b"\033[?25h"    # Show cursor
+        b"\033[0m"      # Reset SGR attributes
+    )
+
+    def _find_last_content_row(self, rows: int, cols: int) -> int | None:
+        """Return the 0-based viewport row of the last non-empty line, or None if blank."""
+        if rows <= 0 or cols <= 0:
+            return None
+        vadjust = self._terminal.get_vadjustment()
+        if vadjust is None:
+            return rows - 1
+        screen_top = max(
+            int(round(vadjust.get_lower())),
+            int(round(vadjust.get_upper() - vadjust.get_page_size())),
+        )
+        try:
+            for rel_row in range(rows - 1, -1, -1):
+                buf_row = screen_top + rel_row
+                result = self._terminal.get_text_range_format(
+                    Vte.Format.TEXT, buf_row, 0, buf_row, cols - 1
+                )
+                text = result[0] if isinstance(result, tuple) else result
+                if text and text.replace("\x00", "").strip():
+                    return rel_row
+            return None
+        except Exception as e:
+            logger.debug(f"TerminalTab: Failed to inspect viewport rows on reconnect: {e}")
+            return rows - 1
+
+    def _cancel_reconnect_prep(self) -> None:
+        """Disconnect any pending reconnect cursor-positioning callbacks."""
+        if self._reconnect_prep_sid:
+            try:
+                self._terminal.disconnect(self._reconnect_prep_sid)
+            except Exception:
+                pass
+            self._reconnect_prep_sid = 0
+        if self._reconnect_prep_timer_id:
+            GLib.source_remove(self._reconnect_prep_timer_id)
+            self._reconnect_prep_timer_id = 0
+
+    def _position_cursor_at_tail(self) -> None:
+        """Move the cursor to a fresh line immediately after the last non-empty viewport row."""
+        rows = self._terminal.get_row_count()
+        cols = self._terminal.get_column_count()
+        if rows <= 0 or cols <= 0:
+            self._terminal.feed(b"\r\n")
+            return
+
+        last_row = self._find_last_content_row(rows, cols)
+        if last_row is None:
+            self._terminal.feed(b"\033[1;1H")
+        else:
+            self._terminal.feed(f"\033[{last_row + 1};1H\r\n".encode("ascii"))
+
+    def _prepare_terminal_for_reconnect(self, on_ready: Callable[[], None]) -> None:
+        """Reset dirty terminal modes, wait for VTE to switch screens, then position cursor."""
+        self._cancel_reconnect_prep()
+        self._osc52_parser.reset()
+        self._held_output.clear()
+        self._selecting = False
+        self._selection_unfrozen = False
+
+        # VTE processes feed() asynchronously on the main loop, so inspecting
+        # viewport rows immediately after feeding ?1047l would still read the
+        # alternate screen (or stale adjustment bounds). Wait for VTE to apply
+        # the reset sequence before querying rows and starting the new session.
+        completed = False
+
+        def _finish(*_args: Any) -> bool:
+            nonlocal completed
+            if completed:
+                return False
+            completed = True
+            self._cancel_reconnect_prep()
+            self._position_cursor_at_tail()
+            on_ready()
+            return False
+
+        self._reconnect_prep_sid = self._terminal.connect("contents-changed", _finish)
+        self._reconnect_prep_timer_id = GLib.timeout_add(30, _finish)
+        self._terminal.feed(self._RECONNECT_RESET_SEQ)
+
     def _on_reconnect_key(self, terminal: Vte.Terminal, text: str, size: int) -> None:
         if "\x04" in text:
             if self._reconnect_sid:
@@ -1272,12 +1366,9 @@ class TerminalTab(Gtk.Box):
                 terminal.disconnect(self._reconnect_sid)
                 self._reconnect_sid = 0
             self._set_status(_("Reconnecting…"), persistent=False)
-            # Reset terminal state (exit alternate screen, show cursor, reset formatting) without clearing screen/history
-            self._terminal.feed(b"\033[?1049l\033[?25h\033[0m")
-            if self.is_remote:
-                self._connect_remote()
-            else:
-                self._start_local_session()
+            self._prepare_terminal_for_reconnect(
+                self._connect_remote if self.is_remote else self._start_local_session
+            )
 
     def _on_title_changed(self, terminal: Vte.Terminal) -> None:
         pass
@@ -1486,6 +1577,7 @@ class TerminalTab(Gtk.Box):
         return self._terminal.grab_focus()
 
     def terminate(self) -> None:
+        self._cancel_reconnect_prep()
         self._osc52_parser.reset()
         self._held_output.clear()
         self._selecting = False
